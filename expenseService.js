@@ -129,12 +129,16 @@ function getRandomGeminiModel(excludedModels = new Set()) {
 
 function isRetryableGeminiError(error) {
     const message = String(error.message || '').toLowerCase();
-    return error.status === 429 || error.status === 503 ||
+    return error.status === 429 || error.status === 503 || error.status === 504 ||
         message.includes('empty response') ||
         message.includes('429') ||
         message.includes('too many requests') ||
         message.includes('quota') ||
         message.includes('503') ||
+        message.includes('504') ||
+        message.includes('deadline_exceeded') ||
+        message.includes('deadline expired') ||
+        message.includes('gateway timeout') ||
         message.includes('unavailable') ||
         message.includes('high demand');
 }
