@@ -57,6 +57,7 @@ const GEMINI_MODELS = [
     { name: 'gemini-3.6-flash', weight: 10 },
     { name: 'gemini-3.8-flash', weight: 90 }
 ];
+const GEMINI_REQUEST_TIMEOUT_MS = 30_000;
 
 const GEMINI_RESPONSE_SCHEMA = {
     type: 'OBJECT',
@@ -148,7 +149,17 @@ async function generateGeminiContent(contents, config = {}) {
         const ai = new GoogleGenAI({ apiKey: getRandomGeminiKey() });
         const model = getRandomGeminiModel(previousModel);
         try {
-            const response = await ai.models.generateContent({ model, contents, config });
+            const response = await ai.models.generateContent({
+                model,
+                contents,
+                config: {
+                    ...config,
+                    httpOptions: {
+                        ...config.httpOptions,
+                        timeout: GEMINI_REQUEST_TIMEOUT_MS
+                    }
+                }
+            });
             return response;
         } catch (error) {
             console.error(`[DEBUG] ❌ Gemini API threw an error on attempt ${attempt} using ${model}:`, error.message);
