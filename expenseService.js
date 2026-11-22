@@ -116,8 +116,8 @@ const GEMINI_RESPONSE_SCHEMA = {
     required: ['action', 'text', 'needs_clarification', 'clarification_question', 'entries', 'query']
 };
 
-function getRandomGeminiModel(excludedModel) {
-    const availableModels = GEMINI_MODELS.filter(model => model.name !== excludedModel);
+function getRandomGeminiModel(excludedModels = new Set()) {
+    const availableModels = GEMINI_MODELS.filter(model => !excludedModels.has(model.name));
     const totalWeight = availableModels.reduce((total, model) => total + model.weight, 0);
     let selection = Math.random() * totalWeight;
     for (const model of availableModels) {
@@ -130,6 +130,7 @@ function getRandomGeminiModel(excludedModel) {
 function isRetryableGeminiError(error) {
     const message = String(error.message || '').toLowerCase();
     return error.status === 429 || error.status === 503 ||
+        message.includes('empty response') ||
         message.includes('429') ||
         message.includes('too many requests') ||
         message.includes('quota') ||
@@ -143,11 +144,12 @@ async function generateGeminiContent(contents, config = {}) {
         throw new Error('Missing Gemini API Key.');
     }
 
-    const maxAttempts = Math.min(GEMINI_API_KEYS.length + 1, 3);
-    let previousModel;
+    const maxAttempts = Math.min(GEMINI_MODELS.length, 3);
+    const attemptedModels = new Set();
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const ai = new GoogleGenAI({ apiKey: getRandomGeminiKey() });
-        const model = getRandomGeminiModel(previousModel);
+        const model = getRandomGeminiModel(attemptedModels);
+        attemptedModels.add(model);
         try {
             const response = await ai.models.generateContent({
                 model,
@@ -160,11 +162,13 @@ async function generateGeminiContent(contents, config = {}) {
                     }
                 }
             });
+            if (!response?.text?.trim()) {
+                throw new Error('Gemini returned an empty response.');
+            }
             return response;
         } catch (error) {
             console.error(`[DEBUG] ❌ Gemini API threw an error on attempt ${attempt} using ${model}:`, error.message);
             if (!isRetryableGeminiError(error) || attempt === maxAttempts) throw error;
-            previousModel = model;
             console.log('⚠️ Gemini service is busy or rate limited. Retrying with a newly selected key and model...');
         }
     }
