@@ -1,0 +1,261 @@
+const { fakeSheets } = require('./helpers/env');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const jwt = require('jsonwebtoken');
+const { installTelegramStub, createFakeGenAI } = require('./helpers/stubs');
+
+// In-memory MongoDB (dev-only). Path can be supplied via MMS_MODULE_PATH.
+let MongoMemoryServer = null;
+try {
+    ({ MongoMemoryServer } = require(process.env.MMS_MODULE_PATH || 'mongodb-memory-server-core'));
+} catch (_) { /* skipped below */ }
+
+const realFetch = globalThis.fetch;
+const SHEET = 'sheet-server-personal';
+const SHEET_URL = `https://docs.google.com/spreadsheets/d/${SHEET}/edit#gid=0`;
+
+test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !MongoMemoryServer && 'mongodb-memory-server-core not installed' }, async (t) => {
+    // Persistent dbPath so data survives the simulated outage/restart (like a real Atlas cluster)
+    const dbPath = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'tracker-test-db-'));
+    const mem = await MongoMemoryServer.create({ instance: { dbPath, storageEngine: 'wiredTiger' } });
+    process.env.MONGO_URI = mem.getUri() + 'tracker-test';
+
+    const tg = installTelegramStub();
+    const fakeAI = createFakeGenAI();
+    const gemini = require('../lib/gemini');
+    gemini.setGenAIClientFactory(fakeAI.factory);
+    const { setSheetsClient } = require('../lib/sheets');
+    const { getMonthSheetName, formatISTDate } = require('../lib/time');
+    const { EXPENSE_HEADERS } = require('../lib/expenses');
+    const mongoose = require('mongoose');
+    const { User, ProcessedUpdate, connectDB } = require('../models');
+    const middleware = require('../telegramMiddleware');
+    const app = require('../server');
+
+    const server = app.listen(0);
+    await new Promise(r => server.once('listening', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    let nextUpdate = 5000;
+    async function sendUpdate(text, { chatId = 42, username = 'alice', secret = 'test-webhook-secret', updateId, message } = {}) {
+        const uid = updateId ?? ++nextUpdate;
+        const body = { update_id: uid, message: message ?? { message_id: uid, text, chat: { id: chatId }, from: { username } } };
+        const headers = { 'content-type': 'application/json' };
+        if (secret) headers['x-telegram-bot-api-secret-token'] = secret;
+        const res = await realFetch(`${base}/telegram/webhook`, { method: 'POST', headers, body: JSON.stringify(body) });
+        return { status: res.status, body: await res.text() };
+    }
+    const lastText = () => tg.texts().at(-1);
+
+    function resetSheets() {
+        fakeSheets.reset();
+        setSheetsClient(fakeSheets);
+        fakeSheets.createBook(SHEET, { [getMonthSheetName()]: [EXPENSE_HEADERS, [formatISTDate(), '120', 'Food & Dining', '', '', 'lunch', 'UPI', 'Need', '2026-01-01 10:00:00']] });
+    }
+    resetSheets();
+    await connectDB();
+    await User.deleteMany({});
+    await ProcessedUpdate.deleteMany({});
+
+    t.after(async () => {
+        server.closeAllConnections();
+        server.close();
+        tg.restore();
+        await mongoose.disconnect().catch(() => {});
+        await mem.stop({ doCleanup: true, force: true }).catch(() => {});
+        require('fs').rmSync(dbPath, { recursive: true, force: true });
+    });
+
+    await t.test('rejects requests without the Telegram secret', async () => {
+        const r = await sendUpdate('/today', { secret: 'wrong' });
+        assert.equal(r.status, 403);
+    });
+
+    await t.test('new user without a sheet is sent to setup', async () => {
+        tg.clear();
+        const r = await sendUpdate('hello', { chatId: 1 });
+        assert.equal(r.status, 200);
+        assert.equal(lastText(), "⚠️ You haven't set up your Google Sheet yet. Type /start for instructions.");
+    });
+
+    await t.test('/start replies with instructions (HTML formatted) and registers the command menu', async () => {
+        tg.clear();
+        await sendUpdate('/start', { chatId: 1 });
+        const msg = tg.messages().at(-1);
+        assert.equal(msg.parse_mode, 'HTML');
+        assert.match(msg.text, /^Hello alice! Welcome/);
+        assert.match(msg.text, /<b>Editor<\/b>/);
+        assert.ok(tg.sent.some(s => s.method === 'setMyCommands'));
+    });
+
+    await t.test('pasting a sheet link the bot cannot access gives the sharing instructions', async () => {
+        tg.clear();
+        await sendUpdate('https://docs.google.com/spreadsheets/d/not-shared/edit', { chatId: 42 });
+        assert.match(lastText(), /couldn't access that Google Sheet/);
+        assert.equal((await User.findOne({ chatId: 42 })).spreadsheetId, undefined);
+    });
+
+    await t.test('pasting a shared sheet link links it; /status shows it', async () => {
+        tg.clear();
+        await sendUpdate(SHEET_URL, { chatId: 42 });
+        assert.match(lastText(), /Success! Linked your Personal Expense Sheet/);
+        const u = await User.findOne({ chatId: 42 });
+        assert.equal(u.spreadsheetId, SHEET);
+        assert.equal(u.username, 'alice');
+        await sendUpdate('/status@MyExpenseBot', { chatId: 42 });
+        assert.match(lastText(), new RegExp(`✅ Linked \\(<code>${SHEET}</code>\\)`));
+    });
+
+    await t.test('configured user: /today works', async () => {
+        tg.clear();
+        await sendUpdate('/today', { chatId: 42 });
+        assert.equal(lastText(), "Today's Total Expenses: ₹120.00");
+    });
+
+    await t.test('BUG FIX: after the Mongo connection drops (frozen serverless instance) the user is NOT sent to setup', async () => {
+        // Simulate a Vercel freeze/thaw: the server goes away and comes back while our client is stale.
+        // mongodb-memory-server may come back EMPTY after a restart; a real cluster keeps its data,
+        // so snapshot the users and restore them after the restart.
+        const snapshot = await User.find({}).lean();
+        await mem.stop({ doCleanup: false, force: false });
+
+        tg.clear();
+        middleware._resetMiddlewareState();
+        const during = await sendUpdate('/today', { chatId: 42 });
+        assert.equal(during.status, 200, 'always 200 so Telegram does not re-deliver');
+        assert.equal(lastText(), middleware.DB_UNAVAILABLE_MESSAGE, 'outage must not be reported as "no config"');
+        assert.ok(!tg.texts().some(t => /haven't set up/.test(t)));
+
+        await mem.start(true);
+        {
+            // restore through an independent client so the app's own (stale) connection is untouched
+            const restore = await mongoose.createConnection(process.env.MONGO_URI).asPromise();
+            // upsert: depending on the platform the memory server may or may not have kept the data
+            for (const doc of snapshot) {
+                await restore.collection('users').replaceOne({ _id: doc._id }, doc, { upsert: true });
+            }
+            await restore.close();
+        }
+        tg.clear();
+        const after = await sendUpdate('/today', { chatId: 42 });
+        assert.equal(after.status, 200);
+        assert.equal(lastText(), "Today's Total Expenses: ₹120.00", 'reconnects and loads the config');
+        assert.equal(mongoose.connection.readyState, 1);
+    });
+
+    await t.test('duplicate Telegram deliveries are ignored across instances (Mongo-backed idempotency)', async () => {
+        fakeAI.setScript([{ calls: [{ name: 'logExpense', args: { is_error: false, error_message: '', amount: 30, category: 'Food & Dining', subcategory: '', description: 'tea', merchant: '', payment_method: 'UPI', need_want: 'Want', date: formatISTDate() } }] }, {}]);
+        tg.clear();
+        const before = fakeSheets.rows(SHEET, getMonthSheetName()).length;
+        await sendUpdate('30 tea', { chatId: 42, updateId: 777001 });
+        middleware._resetMiddlewareState(); // a different serverless instance has an empty memory cache
+        const second = await sendUpdate('30 tea', { chatId: 42, updateId: 777001 });
+        assert.equal(second.body, 'Ignored: Already processed');
+        assert.equal(fakeSheets.rows(SHEET, getMonthSheetName()).length, before + 1, 'logged exactly once');
+        assert.equal(tg.texts().filter(t => t.includes('Added Expense')).length, 1);
+        assert.ok(tg.sent.some(s => s.method === 'sendChatAction'), 'typing indicator shown');
+    });
+
+    await t.test('legacy username-keyed users still resolve; regex metacharacters are escaped', async () => {
+        await User.create({ chatId: 900, username: 'legacy.user', spreadsheetId: SHEET });
+        tg.clear();
+        await sendUpdate('/month', { chatId: 901, username: 'Legacy.User' });
+        assert.equal(lastText(), "This Month's Total Expenses: ₹150.00");
+        tg.clear();
+        await sendUpdate('/month', { chatId: 902, username: 'legacyXuser' });
+        assert.match(lastText(), /haven't set up/);
+    });
+
+    await t.test('unexpected handler errors still return 200 and tell the user', async () => {
+        const orig = User.findOneAndUpdate;
+        User.findOneAndUpdate = function (filter, update, opts) {
+            if (update && update.spreadsheetId) throw new Error('boom');
+            return orig.call(this, filter, update, opts);
+        };
+        try {
+            tg.clear();
+            const r = await sendUpdate(`/expensesheet ${SHEET_URL}`, { chatId: 43 });
+            assert.equal(r.status, 200);
+            assert.match(lastText(), /Something went wrong/);
+        } finally {
+            User.findOneAndUpdate = orig;
+        }
+    });
+
+    await t.test('dashboard: link works, bad dates rejected, forged & revoked tokens rejected', async () => {
+        tg.clear();
+        await sendUpdate('/dashboard', { chatId: 42 });
+        const link = lastText().match(/\?token=([^\s<]+)/);
+        assert.ok(link, 'magic link sent');
+        const token = link[1];
+        const api = (tok, qs = '') => realFetch(`${base}/api/dashboard/data${qs}`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+
+        let res = await api(token);
+        assert.equal(res.status, 200);
+        assert.equal((await res.json())[0].Amount, 120);
+        assert.equal((await api(token, '?start=2026-01-01&end=2026-12-31')).status, 200);
+        assert.equal((await api(token, '?start=bad&end=2026-12-31')).status, 400);
+        assert.equal((await api(null)).status, 401);
+
+        const forged = jwt.sign({ spreadsheetId: 'someone-elses-sheet', username: 'x' }, 'super-secret-demo-key', { expiresIn: '7d' });
+        assert.equal((await api(forged)).status, 403, 'old hardcoded default secret no longer accepted');
+
+        const legacyShape = jwt.sign({ spreadsheetId: SHEET, username: 'alice' }, app.getJwtSecret(), { expiresIn: '7d' });
+        assert.equal((await api(legacyShape)).status, 200, 'tokens without chatId (old format) still work with the real secret');
+
+        await sendUpdate('/revoke', { chatId: 42 });
+        assert.match(lastText(), /signed out/);
+        assert.equal((await api(token)).status, 403, 'revoked');
+    });
+
+    await t.test('non-text and edited messages are ignored with 200', async () => {
+        let r = await sendUpdate(null, { message: { message_id: 1, chat: { id: 42 }, from: { username: 'alice' }, sticker: {} } });
+        assert.equal(r.status, 200);
+        const res = await realFetch(`${base}/telegram/webhook`, {
+            method: 'POST', headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'test-webhook-secret' },
+            body: JSON.stringify({ update_id: 1, edited_message: { text: 'x', chat: { id: 1 } } })
+        });
+        assert.equal(res.status, 200);
+    });
+
+    await t.test('HTML rejected by Telegram falls back to plain text', async () => {
+        tg.clear();
+        tg.state.failNextWith400 = 1;
+        await sendUpdate('/today', { chatId: 42 });
+        const msgs = tg.messages();
+        assert.equal(msgs.length, 2);
+        assert.equal(msgs[1].parse_mode, undefined);
+        assert.equal(msgs[1].text, "Today's Total Expenses: ₹150.00");
+    });
+
+    await t.test('WhatsApp webhook: open when no secret configured, enforced when configured', async () => {
+        const post = (headers = {}) => realFetch(`${base}/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ data: { type: 'image' } }) });
+        assert.equal((await post()).status, 200);
+        process.env.WHATSAPP_WEBHOOK_SECRET = 'wa-secret';
+        try {
+            assert.equal((await post()).status, 403);
+            assert.equal((await post({ 'x-webhook-secret': 'wa-secret' })).status, 200);
+        } finally {
+            process.env.WHATSAPP_WEBHOOK_SECRET = '';
+        }
+    });
+
+    await t.test('without MONGO_URI (local dev) the .env per-username fallback still works', async () => {
+        const saved = process.env.MONGO_URI;
+        process.env.MONGO_URI = '';
+        process.env.Bob_SPREADSHEET_ID = SHEET;
+        try {
+            tg.clear();
+            await sendUpdate('/today', { chatId: 77, username: 'bob' });
+            assert.equal(lastText(), "Today's Total Expenses: ₹150.00");
+        } finally {
+            process.env.MONGO_URI = saved;
+            delete process.env.Bob_SPREADSHEET_ID;
+        }
+    });
+
+    await t.test('health endpoint', async () => {
+        const res = await realFetch(`${base}/health`);
+        assert.equal((await res.json()).status, 'ok');
+    });
+});

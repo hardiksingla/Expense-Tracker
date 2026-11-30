@@ -2,10 +2,11 @@
   "name": "webhook-server",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test-gemini.js"
+    "test": "node --test --test-force-exit \"test/*.test.js\"",
+    "test:live": "node test/live-gemini.js"
   },
   "keywords": [],
   "author": "",

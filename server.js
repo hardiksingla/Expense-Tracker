@@ -1,18 +1,24 @@
-const dns = require('dns');
-try { dns.setServers(['8.8.8.8', '8.8.4.4']); } catch (_) {}
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const path = require('path');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
-const { connectDB, User } = require('./models');
-connectDB();
-const { processExpenseMessage, getTodayTotal, getMonthTotal, getAveragePerDayThisMonth, getCategoryOverviewThisMonth, undoLastExpense, getLastExpense, getAllExpenses, verifySpreadsheetAccess, refreshFuelPrices, ensureBikeSheetsExist } = require('./expenseService');
+const { connectDB, isDbConfigured, User } = require('./models');
+// Warm up the DB connection on cold start; failures are handled per request.
+connectDB().catch(() => {});
+const {
+    processExpenseMessage, getTodayTotal, getMonthTotal, getAveragePerDayThisMonth, getCategoryOverviewThisMonth,
+    undoLastExpense, getLastExpense, getAllExpenses, verifySpreadsheetAccess, refreshFuelPrices, ensureBikeSheetsExist
+} = require('./expenseService');
 const { telegramAuthMiddleware, verifyTelegramWebhook } = require('./telegramMiddleware');
+const { sendTelegramReply, sendChatAction, registerBotCommands } = require('./lib/telegram');
+const { isValidISODate } = require('./lib/time');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const SERVICE_ACCOUNT_EMAIL = process.env.SERVICE_ACCOUNT_EMAIL || 'sheet-bot@hazel-charter-505618-s2.iam.gserviceaccount.com';
+const SHEET_URL_RE = /https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/;
 
 app.use(express.json());
 app.use(cors());
@@ -22,42 +28,57 @@ app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-demo-key';
+/**
+ * Secret used to sign dashboard links.
+ * JWT_SECRET if set; otherwise derived from the bot token (secret, stable across deploys/instances).
+ * Never a hardcoded value - that allowed anyone to forge dashboard tokens.
+ */
+let ephemeralSecret = null;
+function getJwtSecret() {
+    if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+    if (process.env.TELEGRAM_BOT_TOKEN) {
+        return crypto.createHmac('sha256', process.env.TELEGRAM_BOT_TOKEN).update('expense-dashboard-jwt-v1').digest('hex');
+    }
+    if (!ephemeralSecret) {
+        console.warn("⚠️ Neither JWT_SECRET nor TELEGRAM_BOT_TOKEN is set; dashboard links will only work until this instance restarts.");
+        ephemeralSecret = crypto.randomBytes(32).toString('hex');
+    }
+    return ephemeralSecret;
+}
 
-// Idempotency cache: store recently processed update IDs
-const processedUpdates = new Set();
 // Health check endpoint
 app.get('/health', (req, res) => {
     res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-async function sendTelegramReply(chatId, text) {
-    if (!TELEGRAM_BOT_TOKEN) {
-        console.error("Missing TELEGRAM_BOT_TOKEN to send replies");
-        return;
-    }
-    try {
-        await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: chatId, text: text })
-        });
-    } catch (e) {
-        console.error("Failed to send telegram message:", e);
-    }
+function safeEqual(a, b) {
+    const ba = Buffer.from(String(a));
+    const bb = Buffer.from(String(b));
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
 // WhatsApp Webhook endpoint
 app.post('/webhook', async (req, res) => {
-    const payload = req.body;
+    // Optional shared secret: set WHATSAPP_WEBHOOK_SECRET and send it as the
+    // "x-webhook-secret" header or "?secret=" query parameter from the WhatsApp provider.
+    const waSecret = process.env.WHATSAPP_WEBHOOK_SECRET;
+    if (waSecret) {
+        const provided = req.headers['x-webhook-secret'] || req.query.secret;
+        if (!provided || !safeEqual(provided, waSecret)) {
+            console.error('Unauthorized WhatsApp webhook request blocked');
+            return res.status(403).send('Forbidden');
+        }
+    }
 
+    const payload = req.body;
     try {
         const message = payload?.data?.body;
         const msgType = payload?.data?.type;
 
         if (message && msgType === 'text') {
             const spreadsheetId = process.env.Hardiksingla07_SPREADSHEET_ID;
-            await processExpenseMessage(message, spreadsheetId);
+            const result = await processExpenseMessage(message, spreadsheetId);
+            if (result?.error) console.error("WA processing error:", result.error);
         }
         // ONLY send 200 AFTER processing is complete to keep Vercel alive
         res.status(200).send('Webhook processed');
@@ -67,242 +88,288 @@ app.post('/webhook', async (req, res) => {
     }
 });
 
-// Telegram Webhook endpoint
-app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, async (req, res) => {
-    const payload = req.body;
-    console.log(payload);
+// ---------------------------------------------------------------------------
+// Telegram commands
+// ---------------------------------------------------------------------------
 
-    // return res.status(200).send('Webhook processed');
+const NO_EXPENSE_SHEET_MSG = `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`;
 
-    try {
-        const updateId = payload?.update_id;
-        if (updateId) {
-            if (processedUpdates.has(updateId)) {
-                console.log(`[Idempotency] Ignoring already processed update_id: ${updateId}`);
-                return res.status(200).send('Ignored: Already processed');
-            }
-            processedUpdates.add(updateId);
-            // Keep cache size bounded
-            if (processedUpdates.size > 200) {
-                const first = processedUpdates.values().next().value;
-                processedUpdates.delete(first);
-            }
-        }
-
-        // Safe access Telegram message payload
-        const msgObj = payload?.message;
-        const { username, spreadsheetId, bikeSpreadsheetId } = req;
-        const text = msgObj.text;
-        const chatId = req.chatId || msgObj.chat?.id;
-
-        if (!text) {
-            return res.status(200).send('Ignored: No text');
-        }
-
-        console.log(`Processing Telegram Command: "${text}" from ${username}`);
-
-        if (text === '/start') {
-            await sendTelegramReply(chatId, `Hello ${username}! Welcome to your personal expense tracker. 📊\n\nTo get started with personal expenses:\n1. Create a new Google Sheet.\n2. Share it as an **Editor** with our service bot:\nsheet-bot@hazel-charter-505618-s2.iam.gserviceaccount.com\n3. Copy the URL of the Google Sheet and send it to me here.\n\n🏍️ **Triumph Speed 400 Motorcycle Tracker**:\nTo track fuel, maintenance, and bike observations, share a dedicated Google Sheet with the bot and send:\n/bikesheet <Google Sheet URL>\n\nOnce done, you can start logging expenses immediately!`);
-            return res.status(200).send('Telegram webhook processed');
-        }
-
-        if (text.startsWith('/bikesheet') || text.startsWith('/bike_sheet')) {
-            const match = text.match(/https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-            if (!match) {
-                await sendTelegramReply(chatId, `⚠️ Please provide a valid Google Sheet URL. Example:\n/bikesheet https://docs.google.com/spreadsheets/d/your-sheet-id`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const newBikeSpreadsheetId = match[1];
-
-            const hasAccess = await verifySpreadsheetAccess(newBikeSpreadsheetId);
-            if (!hasAccess) {
-                await sendTelegramReply(chatId, `⚠️ I couldn't access that Google Sheet. Please make sure you have shared it with:\nsheet-bot@hazel-charter-505618-s2.iam.gserviceaccount.com\nas an **Editor** and try sending the link again.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-
-            await User.findOneAndUpdate(
-                { chatId },
-                { username, bikeSpreadsheetId: newBikeSpreadsheetId },
-                { upsert: true, returnDocument: 'after' }
-            );
-            await ensureBikeSheetsExist(newBikeSpreadsheetId);
-            await sendTelegramReply(chatId, `🏍️ Success! Linked your Triumph Speed 400 bike tracker.\nWorksheets 'BikeExpenses' and 'FuelPrices' are configured.\nYou can now log fuel refills (e.g., "500 petrol odo 1200"), service expenses, or observations!`);
-            return res.status(200).send('Telegram webhook processed');
-        }
-
-        if (text === '/sheets' || text === '/status') {
-            const expMsg = spreadsheetId ? `✅ Linked (\`${spreadsheetId}\`)` : `❌ Not linked (send sheet link or /expensesheet <URL>)`;
-            const bikeMsg = bikeSpreadsheetId ? `✅ Linked (\`${bikeSpreadsheetId}\`)` : `❌ Not linked (send /bikesheet <URL>)`;
-            await sendTelegramReply(chatId, `📊 **Your Configured Spreadsheets**:\n\n1️⃣ **Personal Expenses Sheet**:\n${expMsg}\n\n2️⃣ **Triumph Speed 400 Bike Sheet**:\n${bikeMsg}\n\n💡 **How to link or change**:\n• Personal expenses: \`/expensesheet <Google Sheet URL>\` (or paste link)\n• Bike tracker: \`/bikesheet <Google Sheet URL>\``);
-            return res.status(200).send('Telegram webhook processed');
-        }
-
-        if (text.startsWith('/expensesheet') || text.match(/https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/)) {
-            const match = text.match(/https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-            if (!match) {
-                await sendTelegramReply(chatId, `⚠️ Please provide a valid Google Sheet URL. Example:\n/expensesheet https://docs.google.com/spreadsheets/d/your-sheet-id`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const newSpreadsheetId = match[1];
-
-            const hasAccess = await verifySpreadsheetAccess(newSpreadsheetId);
-            if (!hasAccess) {
-                await sendTelegramReply(chatId, `⚠️ I couldn't access that Google Sheet. Please make sure you have shared it with:\nsheet-bot@hazel-charter-505618-s2.iam.gserviceaccount.com\nas an **Editor** and try sending the link again.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-
-            await User.findOneAndUpdate(
-                { chatId },
-                { username, spreadsheetId: newSpreadsheetId },
-                { upsert: true, returnDocument: 'after' }
-            );
-            await sendTelegramReply(chatId, `🎉 Success! Linked your Personal Expense Sheet.\nYou can now start logging expenses directly by typing them (e.g., "150 lunch").`);
-            return res.status(200).send('Telegram webhook processed');
-        }
-
-        if (!spreadsheetId && !bikeSpreadsheetId) {
-            await sendTelegramReply(chatId, `⚠️ You haven't set up your Google Sheet yet. Type /start for instructions.`);
-            return res.status(200).send('Ignored: No spreadsheet setup');
-        }
-
-        if (text === '/today') {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const total = await getTodayTotal(spreadsheetId);
-            await sendTelegramReply(chatId, `Today's Total Expenses: ₹${total.toFixed(2)}`);
-        }
-        else if (text === '/month') {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const total = await getMonthTotal(spreadsheetId);
-            await sendTelegramReply(chatId, `This Month's Total Expenses: ₹${total.toFixed(2)}`);
-        }
-        else if (text === '/avg') {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const stats = await getAveragePerDayThisMonth(spreadsheetId);
-            if (!stats) {
-                await sendTelegramReply(chatId, "⚠️ Could not fetch average. Ensure Google Sheets is configured.");
-            } else {
-                const projected = stats.average * 30;
-                const msg = `Your total expenses for this month (${stats.monthName} 1 to ${stats.monthName} ${stats.daysPast}, ${stats.year}) are **₹${stats.total.toFixed(2)}** across ${stats.transactionCount} transactions.\n\nOver the ${stats.daysPast} days so far, your average daily expense is **₹${stats.average.toFixed(2)} per day**.\n\nProjected Monthly Total: **₹${projected.toFixed(2)}**`;
-                await sendTelegramReply(chatId, msg);
-            }
-        }
-        else if (text.startsWith('/overview')) {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const args = text.split(' ');
-            const targetMonth = args.length > 1 ? args.slice(1).join(' ') : null;
-            const overviewStr = await getCategoryOverviewThisMonth(spreadsheetId, targetMonth);
-            if (overviewStr) {
-                if (overviewStr.error) {
-                    await sendTelegramReply(chatId, `⚠️ ${overviewStr.error}`);
-                } else {
-                    await sendTelegramReply(chatId, overviewStr);
-                }
-            } else {
-                await sendTelegramReply(chatId, "⚠️ Could not fetch overview. Ensure Google Sheets is configured.");
-            }
-        }
-        else if (text === '/undo') {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const deletedAmount = await undoLastExpense(spreadsheetId);
-            if (deletedAmount !== null) {
-                await sendTelegramReply(chatId, `↩️ Undid the last recorded expense of ₹${deletedAmount}.`);
-            } else {
-                await sendTelegramReply(chatId, `⚠️ Could not find anything to undo.`);
-            }
-        }
-        else if (text === '/last') {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const lastExp = await getLastExpense(spreadsheetId);
-            if (lastExp) {
-                await sendTelegramReply(chatId, `🕒 Last Expense:\n₹${lastExp.amount} for ${lastExp.category}\nDate: ${lastExp.date}\nDescription: ${lastExp.description}\nAdded At: ${lastExp.addedAt}`);
-            } else {
-                await sendTelegramReply(chatId, `⚠️ No recent expenses found.`);
-            }
-        }
-        else if (text === '/dashboard') {
-            if (!spreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ You haven't linked a personal expense sheet yet. Send your Google Sheet link or /expensesheet <URL> to set it up.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const token = jwt.sign({ spreadsheetId, username }, JWT_SECRET, { expiresIn: '7d' });
-            // Try to figure out current host
-            const host = req.get('host');
-            const protocol = req.protocol === 'https' || req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-            const magicLink = `${protocol}://${host}/?token=${token}`;
-            await sendTelegramReply(chatId, `🎨 Here is your magic link to the dashboard (valid for 7 days):\n${magicLink}`);
-        }
-        else if (text === '/refreshfuel' || text === '/refreshfuelprices') {
-            if (!bikeSpreadsheetId) {
-                await sendTelegramReply(chatId, `⚠️ No bike spreadsheet configured. Link one with /bikesheet <Google Sheet URL>.`);
-                return res.status(200).send('Telegram webhook processed');
-            }
-            const result = await refreshFuelPrices(bikeSpreadsheetId);
-            if (result.error) {
-                await sendTelegramReply(chatId, `⚠️ Error refreshing fuel prices: ${result.error}`);
-            } else {
-                const lines = result.prices.map(p => `• ${p.original_name || p.fuel_name}: ₹${p.price_per_litre.toFixed(2)}/L${p.is_default ? ' (Default)' : ''}${p.active ? '' : ' [Inactive]'}`);
-                await sendTelegramReply(chatId, `⛽ Fuel prices refreshed from sheet:\n${lines.join('\n')}`);
-            }
-        }
-        else {
-            const aiResult = await processExpenseMessage(text, spreadsheetId, {
-                chatId,
-                sendTelegramReply,
-                bikeSpreadsheetId,
-                messageId: msgObj.message_id
-            });
-            if (aiResult.error) {
-                // LLM or Service error
-                await sendTelegramReply(chatId, `⚠️ Oops! ${aiResult.error}`);
-            } else if (aiResult.finalReply) {
-                await sendTelegramReply(chatId, aiResult.finalReply);
-            }
-        }
-
-        // ONLY send 200 AFTER everything, including fetch(), is fully complete so Vercel does not terminate the process.
-        res.status(200).send('Telegram webhook processed');
-    } catch (error) {
-        console.error("Error processing telegram webhook:", error);
-        res.status(500).send('Internal Error');
-    }
-});
-
-// Middleware for checking JWT
-function authenticateToken(req, res, next) {
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
-    if (token == null) return res.sendStatus(401);
-
-    jwt.verify(token, JWT_SECRET, (err, user) => {
-        if (err) return res.sendStatus(403);
-        req.user = user;
-        next();
-    });
+function startMessage(username) {
+    return `Hello ${username}! Welcome to your personal expense tracker. 📊\n\nTo get started with personal expenses:\n1. Create a new Google Sheet.\n2. Share it as an **Editor** with our service bot:\n${SERVICE_ACCOUNT_EMAIL}\n3. Copy the URL of the Google Sheet and send it to me here.\n\n🏍️ **Triumph Speed 400 Motorcycle Tracker**:\nTo track fuel, maintenance, and bike observations, share a dedicated Google Sheet with the bot and send:\n/bikesheet <Google Sheet URL>\n\nOnce done, you can start logging expenses immediately!`;
 }
 
-// API endpoint for dashboard data
+const HELP_MESSAGE = `🤖 **What I can do**
+
+Just type an expense, e.g. "150 lunch" or "spent 25 on tea and 45 on samosa".
+Ask questions, e.g. "how much did I spend on food this week?"
+
+**Commands**
+/today – today's total
+/month – this month's total
+/avg – average spend per day this month
+/overview [month] – category breakdown (e.g. /overview October)
+/last – show the last expense
+/undo – delete the last expense
+/dashboard – link to the web dashboard
+/revoke – sign out all dashboard links
+/status – show linked spreadsheets
+/expensesheet <URL> – link personal expense sheet
+/bikesheet <URL> – link bike tracker sheet
+/refreshfuel – reload fuel prices from the bike sheet`;
+
+function accessErrorMessage() {
+    return `⚠️ I couldn't access that Google Sheet. Please make sure you have shared it with:\n${SERVICE_ACCOUNT_EMAIL}\nas an **Editor** and try sending the link again.`;
+}
+
+async function requireDbForLinking(ctx) {
+    if (isDbConfigured()) return true;
+    await ctx.reply(`⚠️ Linking sheets isn't available because the database isn't configured on this server.`);
+    return false;
+}
+
+function linkUpdate(ctx, fields) {
+    const update = { ...fields };
+    if (ctx.rawUsername) update.username = ctx.rawUsername;
+    return User.findOneAndUpdate({ chatId: ctx.chatId }, update, { upsert: true, returnDocument: 'after' });
+}
+
+/** Commands that work before any sheet is linked. */
+const setupCommands = {
+    '/start': async (ctx) => {
+        await registerBotCommands();
+        await ctx.reply(startMessage(ctx.username));
+    },
+    '/help': async (ctx) => {
+        await registerBotCommands();
+        await ctx.reply(HELP_MESSAGE);
+    },
+    '/bikesheet': async (ctx) => {
+        const match = ctx.text.match(SHEET_URL_RE);
+        if (!match) {
+            return ctx.reply(`⚠️ Please provide a valid Google Sheet URL. Example:\n/bikesheet https://docs.google.com/spreadsheets/d/your-sheet-id`);
+        }
+        if (!await requireDbForLinking(ctx)) return;
+        const newBikeSpreadsheetId = match[1];
+        if (!await verifySpreadsheetAccess(newBikeSpreadsheetId)) return ctx.reply(accessErrorMessage());
+
+        await linkUpdate(ctx, { bikeSpreadsheetId: newBikeSpreadsheetId });
+        await ensureBikeSheetsExist(newBikeSpreadsheetId);
+        await ctx.reply(`🏍️ Success! Linked your Triumph Speed 400 bike tracker.\nWorksheets 'BikeExpenses' and 'FuelPrices' are configured.\nYou can now log fuel refills (e.g., "500 petrol odo 1200"), service expenses, or observations!`);
+    },
+    '/status': async (ctx) => {
+        const { spreadsheetId, bikeSpreadsheetId } = ctx;
+        const expMsg = spreadsheetId ? `✅ Linked (\`${spreadsheetId}\`)` : `❌ Not linked (send sheet link or /expensesheet <URL>)`;
+        const bikeMsg = bikeSpreadsheetId ? `✅ Linked (\`${bikeSpreadsheetId}\`)` : `❌ Not linked (send /bikesheet <URL>)`;
+        await ctx.reply(`📊 **Your Configured Spreadsheets**:\n\n1️⃣ **Personal Expenses Sheet**:\n${expMsg}\n\n2️⃣ **Triumph Speed 400 Bike Sheet**:\n${bikeMsg}\n\n💡 **How to link or change**:\n• Personal expenses: \`/expensesheet <Google Sheet URL>\` (or paste link)\n• Bike tracker: \`/bikesheet <Google Sheet URL>\``);
+    },
+    '/expensesheet': async (ctx) => {
+        const match = ctx.text.match(SHEET_URL_RE);
+        if (!match) {
+            return ctx.reply(`⚠️ Please provide a valid Google Sheet URL. Example:\n/expensesheet https://docs.google.com/spreadsheets/d/your-sheet-id`);
+        }
+        if (!await requireDbForLinking(ctx)) return;
+        const newSpreadsheetId = match[1];
+        if (!await verifySpreadsheetAccess(newSpreadsheetId)) return ctx.reply(accessErrorMessage());
+
+        await linkUpdate(ctx, { spreadsheetId: newSpreadsheetId });
+        await ctx.reply(`🎉 Success! Linked your Personal Expense Sheet.\nYou can now start logging expenses directly by typing them (e.g., "150 lunch").`);
+    },
+    '/revoke': async (ctx) => {
+        if (!isDbConfigured()) return ctx.reply(`⚠️ Revoking links isn't available because the database isn't configured on this server.`);
+        await User.updateOne({ chatId: ctx.chatId }, { $inc: { tokenVersion: 1 } });
+        await ctx.reply(`🔒 All existing dashboard links have been signed out. Send /dashboard to get a new one.`);
+    }
+};
+setupCommands['/bike_sheet'] = setupCommands['/bikesheet'];
+setupCommands['/sheets'] = setupCommands['/status'];
+
+function needsExpenseSheet(handler) {
+    return async (ctx) => {
+        if (!ctx.spreadsheetId) return ctx.reply(NO_EXPENSE_SHEET_MSG);
+        return handler(ctx);
+    };
+}
+
+/** Commands that need at least one linked sheet. */
+const sheetCommands = {
+    '/today': needsExpenseSheet(async (ctx) => {
+        const total = await getTodayTotal(ctx.spreadsheetId);
+        await ctx.reply(`Today's Total Expenses: ₹${total.toFixed(2)}`);
+    }),
+    '/month': needsExpenseSheet(async (ctx) => {
+        const total = await getMonthTotal(ctx.spreadsheetId);
+        await ctx.reply(`This Month's Total Expenses: ₹${total.toFixed(2)}`);
+    }),
+    '/avg': needsExpenseSheet(async (ctx) => {
+        const stats = await getAveragePerDayThisMonth(ctx.spreadsheetId);
+        if (!stats) return ctx.reply("⚠️ Could not fetch average. Ensure Google Sheets is configured.");
+        const projected = stats.average * 30;
+        await ctx.reply(`Your total expenses for this month (${stats.monthName} 1 to ${stats.monthName} ${stats.daysPast}, ${stats.year}) are **₹${stats.total.toFixed(2)}** across ${stats.transactionCount} transactions.\n\nOver the ${stats.daysPast} days so far, your average daily expense is **₹${stats.average.toFixed(2)} per day**.\n\nProjected Monthly Total: **₹${projected.toFixed(2)}**`);
+    }),
+    '/overview': needsExpenseSheet(async (ctx) => {
+        const targetMonth = ctx.args.length > 0 ? ctx.args.join(' ') : null;
+        const overview = await getCategoryOverviewThisMonth(ctx.spreadsheetId, targetMonth);
+        if (!overview) return ctx.reply("⚠️ Could not fetch overview. Ensure Google Sheets is configured.");
+        if (overview.error) return ctx.reply(`⚠️ ${overview.error}`);
+        await ctx.reply(overview);
+    }),
+    '/undo': needsExpenseSheet(async (ctx) => {
+        const deletedAmount = await undoLastExpense(ctx.spreadsheetId);
+        if (deletedAmount !== null && deletedAmount !== undefined) {
+            await ctx.reply(`↩️ Undid the last recorded expense of ₹${deletedAmount}.`);
+        } else {
+            await ctx.reply(`⚠️ Could not find anything to undo.`);
+        }
+    }),
+    '/last': needsExpenseSheet(async (ctx) => {
+        const lastExp = await getLastExpense(ctx.spreadsheetId);
+        if (!lastExp) return ctx.reply(`⚠️ No recent expenses found.`);
+        await ctx.reply(`🕒 Last Expense:\n₹${lastExp.amount} for ${lastExp.category}\nDate: ${lastExp.date}\nDescription: ${lastExp.description}\nAdded At: ${lastExp.addedAt}`);
+    }),
+    '/dashboard': needsExpenseSheet(async (ctx) => {
+        const token = jwt.sign({
+            spreadsheetId: ctx.spreadsheetId,
+            username: ctx.username,
+            chatId: ctx.chatId,
+            tv: ctx.dbUser?.tokenVersion || 0
+        }, getJwtSecret(), { expiresIn: '7d' });
+        const req = ctx.req;
+        const host = req.get('host');
+        const protocol = req.protocol === 'https' || req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+        await ctx.reply(`🎨 Here is your magic link to the dashboard (valid for 7 days):\n${protocol}://${host}/?token=${token}`);
+    }),
+    '/refreshfuel': async (ctx) => {
+        if (!ctx.bikeSpreadsheetId) {
+            return ctx.reply(`⚠️ No bike spreadsheet configured. Link one with /bikesheet <Google Sheet URL>.`);
+        }
+        const result = await refreshFuelPrices(ctx.bikeSpreadsheetId);
+        if (result.error) return ctx.reply(`⚠️ Error refreshing fuel prices: ${result.error}`);
+        const lines = result.prices.map(p => `• ${p.original_name || p.fuel_name}: ₹${p.price_per_litre.toFixed(2)}/L${p.is_default ? ' (Default)' : ''}${p.active ? '' : ' [Inactive]'}`);
+        await ctx.reply(`⛽ Fuel prices refreshed from sheet:\n${lines.join('\n')}`);
+    }
+};
+sheetCommands['/refreshfuelprices'] = sheetCommands['/refreshfuel'];
+
+async function handleFreeText(ctx) {
+    await sendChatAction(ctx.chatId, 'typing');
+    const aiResult = await processExpenseMessage(ctx.text, ctx.spreadsheetId, {
+        chatId: ctx.chatId,
+        sendTelegramReply,
+        bikeSpreadsheetId: ctx.bikeSpreadsheetId,
+        messageId: ctx.messageId
+    });
+    if (aiResult.error) {
+        await ctx.reply(`⚠️ Oops! ${aiResult.error}`);
+    } else if (aiResult.finalReply) {
+        await ctx.reply(aiResult.finalReply);
+    }
+}
+
+function parseCommand(text) {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('/')) return { command: null, args: [] };
+    const [first, ...args] = trimmed.split(/\s+/);
+    // "/today@MyBot" in group chats -> "/today"
+    return { command: first.split('@')[0].toLowerCase(), args };
+}
+
+async function routeTelegramText(ctx) {
+    const { command } = ctx;
+
+    if (command && setupCommands[command]) return setupCommands[command](ctx);
+    // Any other message containing a Google Sheet link links the personal expense sheet (as before)
+    if (SHEET_URL_RE.test(ctx.text)) return setupCommands['/expensesheet'](ctx);
+
+    if (!ctx.spreadsheetId && !ctx.bikeSpreadsheetId) {
+        return ctx.reply(`⚠️ You haven't set up your Google Sheet yet. Type /start for instructions.`);
+    }
+
+    if (command && sheetCommands[command]) return sheetCommands[command](ctx);
+    return handleFreeText(ctx);
+}
+
+// Telegram Webhook endpoint
+app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, async (req, res) => {
+    const msgObj = req.body?.message;
+    const text = msgObj?.text;
+    const { chatId } = req;
+
+    if (!text) {
+        return res.status(200).send('Ignored: No text');
+    }
+
+    console.log(`[Telegram] update=${req.body?.update_id} chat=${chatId} user=${req.username} len=${text.length}`);
+
+    const { command, args } = parseCommand(text);
+    const ctx = {
+        req,
+        text,
+        command,
+        args,
+        chatId,
+        messageId: msgObj.message_id,
+        username: req.username,
+        rawUsername: msgObj.from?.username,
+        spreadsheetId: req.spreadsheetId,
+        bikeSpreadsheetId: req.bikeSpreadsheetId,
+        dbUser: req.dbUser,
+        reply: (msg) => sendTelegramReply(chatId, msg)
+    };
+
+    try {
+        await routeTelegramText(ctx);
+    } catch (error) {
+        console.error("Error processing telegram webhook:", error);
+        await sendTelegramReply(chatId, "⚠️ Something went wrong while processing your message. Please try again.").catch(() => {});
+    }
+
+    // Always 200 so Telegram doesn't re-deliver (which would log expenses twice).
+    // Sent only after all work is complete so Vercel does not terminate the process early.
+    res.status(200).send('Telegram webhook processed');
+});
+
+// ---------------------------------------------------------------------------
+// Dashboard API
+// ---------------------------------------------------------------------------
+
+async function authenticateToken(req, res, next) {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    if (!token) return res.sendStatus(401);
+
+    let decoded;
+    try {
+        decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
+    } catch (_) {
+        return res.sendStatus(403);
+    }
+
+    // Tokens issued with a chatId can be revoked (/revoke) and follow sheet re-links.
+    if (decoded.chatId !== undefined && isDbConfigured()) {
+        try {
+            await connectDB();
+            const user = await User.findOne({ chatId: decoded.chatId }).lean();
+            if (!user || (user.tokenVersion || 0) !== (decoded.tv || 0)) return res.sendStatus(403);
+            decoded.spreadsheetId = user.spreadsheetId || decoded.spreadsheetId;
+        } catch (e) {
+            console.error("Dashboard auth DB error:", e.message);
+            return res.status(503).json({ error: "Database temporarily unavailable. Please retry." });
+        }
+    }
+
+    if (!decoded.spreadsheetId) return res.sendStatus(403);
+    req.user = decoded;
+    next();
+}
+
 app.get('/api/dashboard/data', authenticateToken, async (req, res) => {
     try {
         const { spreadsheetId } = req.user;
-        const { start, end } = req.query;
+        const start = req.query.start || null;
+        const end = req.query.end || null;
+        if ((start && !isValidISODate(start)) || (end && !isValidISODate(end))) {
+            return res.status(400).json({ error: "start and end must be YYYY-MM-DD dates" });
+        }
         const data = await getAllExpenses(spreadsheetId, start, end);
         res.json(data);
     } catch (err) {
@@ -311,11 +378,14 @@ app.get('/api/dashboard/data', authenticateToken, async (req, res) => {
     }
 });
 
-app.listen(PORT, () => {
-    if (!process.env.Hardiksingla07_SPREADSHEET_ID) console.warn("⚠️ Hardiksingla07_SPREADSHEET_ID is missing from .env");
-    if (!process.env.TELEGRAM_BOT_TOKEN) console.warn("⚠️ TELEGRAM_BOT_TOKEN is missing from .env");
-    console.log(`🚀 Webhook server is running on port ${PORT}`);
-});
+if (process.env.NODE_ENV !== 'test') {
+    app.listen(PORT, () => {
+        if (!process.env.Hardiksingla07_SPREADSHEET_ID) console.warn("⚠️ Hardiksingla07_SPREADSHEET_ID is missing from .env");
+        if (!process.env.TELEGRAM_BOT_TOKEN) console.warn("⚠️ TELEGRAM_BOT_TOKEN is missing from .env");
+        console.log(`🚀 Webhook server is running on port ${PORT}`);
+    });
+}
 
 module.exports = app;
-
+module.exports.getJwtSecret = getJwtSecret;
+module.exports.parseCommand = parseCommand;
