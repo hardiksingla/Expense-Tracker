@@ -50,10 +50,8 @@ test('multiple expenses -> multiple tool calls, confirmations sent by tools, tra
     assert.equal(r.finalReply, null);
     assert.deepEqual(c.msgs, ['✅ Added Expense: ₹25 for Food & Dining (Want).', '✅ Added Expense: ₹45 for Food & Dining (Want).']);
     assert.equal(fakeSheets.rows(SHEET, 'November 2026').length, 4);
-    // tool results are fed back with matching ids
-    const second = fake.requests[1].contents;
-    assert.equal(second.at(-1).parts[0].functionResponse.id, 'call_0');
-    assert.equal(second.at(-1).parts[0].functionResponse.response.success, true);
+    // pure logging that succeeded ends the loop: no second model call (its text would be discarded)
+    assert.equal(fake.requests.length, 1);
 });
 
 test('query -> model receives totals AND transactions, final reply returned', async () => {
@@ -64,6 +62,8 @@ test('query -> model receives totals AND transactions, final reply returned', as
     ]);
     const r = await gemini.processExpenseMessage('how much in november?', SHEET, { chatId: 1, sendTelegramReply: c.send });
     assert.equal(r.finalReply, 'You spent ₹42 in November.');
+    // tool results are fed back with matching ids
+    assert.equal(fake.requests[1].contents.at(-1).parts[0].functionResponse.id, 'call_0');
     const toolResp = fake.requests[1].contents.at(-1).parts[0].functionResponse.response;
     assert.equal(toolResp.totalAmount, 42);
     assert.equal(toolResp.transactions[0].description, 'tea');
@@ -148,8 +148,8 @@ test('fallback slot: base URL picks the provider; later turns stay on the fallba
         fake.setScript([busyErr(), busyErr(), busyErr(), { calls: [{ name: 'logExpense', args: logArgs(40) }] }, {}]);
         const r = await gemini.processExpenseMessage('40 chai', SHEET, { chatId: 1, sendTelegramReply: c.send });
         assert.equal(r.usedPaidKey, true);
-        assert.deepEqual(fake.requests.map(q => q.provider), ['gemini', 'gemini', 'gemini', 'openai', 'openai']);
-        assert.deepEqual(fake.requests.slice(3).map(q => `${q.apiKey}/${q.model}`), ['velona-key/qwen/test', 'velona-key/qwen/test']);
+        assert.deepEqual(fake.requests.map(q => q.provider), ['gemini', 'gemini', 'gemini', 'openai']);
+        assert.deepEqual(fake.requests.slice(3).map(q => `${q.apiKey}/${q.model}`), ['velona-key/qwen/test']);
         assert.deepEqual(c.msgs, ['✅ Added Expense: ₹40 for Food & Dining (Want).']);
     });
 });
@@ -186,11 +186,26 @@ test('quota errors (per key) still try every free key before paying', async () =
     });
 });
 
+test('a log repeated by the model in a later turn is not saved twice', async () => {
+    const c = setup();
+    const before = fakeSheets.rows(SHEET, 'November 2026').length;
+    fake.setScript([
+        { calls: [{ name: 'logExpense', args: logArgs(25) }, { name: 'queryExpenses', args: { startDate: '2026-11-01', endDate: '2026-11-30' } }] },
+        { calls: [{ name: 'logExpense', args: { ...logArgs(25), subcategory: 'Other' } }] }, // Qwen-style repeat
+        { text: 'Done.' }
+    ]);
+    const r = await gemini.processExpenseMessage('25 tea, and how much this month?', SHEET, { chatId: 1, sendTelegramReply: c.send });
+    assert.equal(r.executedToolsCount, 2);
+    assert.equal(c.msgs.filter(m => m.startsWith('✅')).length, 1);
+    assert.equal(fakeSheets.rows(SHEET, 'November 2026').length, before + 1);
+    assert.equal(fake.requests[2].contents.at(-1).parts[0].functionResponse.response.success, true);
+});
+
 test('once the paid key was needed, later agent turns of the same message go straight to it', async () => {
     await withEnv({ FALLBACK_API_KEY: 'paid-key', FALLBACK_MODEL: 'paid-model' }, async () => {
         const c = setup();
-        fake.setScript([busyErr(), busyErr(), busyErr(), { calls: [{ name: 'logExpense', args: logArgs(30) }] }, { text: '' }]);
-        await gemini.processExpenseMessage('30 tea', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        fake.setScript([busyErr(), busyErr(), busyErr(), { calls: [{ name: 'queryExpenses', args: { startDate: '2026-11-01', endDate: '2026-11-30' } }] }, { text: 'You spent ₹42.' }]);
+        await gemini.processExpenseMessage('how much in november?', SHEET, { chatId: 1, sendTelegramReply: c.send });
         assert.equal(fake.requests.at(-1).apiKey, 'paid-key');
         assert.equal(fake.requests.at(-2).apiKey, 'paid-key');
         assert.equal(fake.requests.length, 5);
