@@ -39,12 +39,13 @@ function installTelegramStub() {
 function createFakeGenAI() {
     const requests = [];
     let script = [];
-    const factory = (apiKey) => ({
+    const factory = (apiKey, candidate) => ({
         models: {
             generateContent: async (req) => {
-                requests.push({ apiKey, model: req.model, config: req.config, contents: JSON.parse(JSON.stringify(req.contents)) });
+                requests.push({ apiKey, provider: candidate?.provider, model: req.model, config: req.config, contents: JSON.parse(JSON.stringify(req.contents)) });
                 let step = script.shift();
                 if (typeof step === 'function') step = step(req);
+                if (step && typeof step.then === 'function') step = await step; // e.g. a request that hangs
                 if (!step) step = { text: '' };
                 if (step instanceof Error) throw step;
                 const parts = [];

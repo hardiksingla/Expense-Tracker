@@ -89,13 +89,137 @@ test('retries transient errors, rotating API keys', async () => {
     assert.notEqual(fake.requests[0].apiKey, fake.requests[1].apiKey);
 });
 
-test('non-retryable errors fail fast with a friendly message (no internal details)', async () => {
+test('bad-request errors fail fast with a friendly message (no internal details)', async () => {
     const c = setup();
-    fake.setScript([Object.assign(new Error('model not found: secret-internal-detail'), { status: 404 })]);
+    fake.setScript([Object.assign(new Error('INVALID_ARGUMENT: secret-internal-detail'), { status: 400 })]);
     const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
     assert.equal(fake.requests.length, 1);
     assert.ok(r.error);
     assert.ok(!r.error.includes('secret-internal-detail'));
+});
+
+// Runs fn with extra env vars set, restoring them afterwards.
+async function withEnv(vars, fn) {
+    const old = {};
+    for (const k of Object.keys(vars)) { old[k] = process.env[k]; process.env[k] = vars[k]; }
+    try { return await fn(); } finally {
+        for (const k of Object.keys(vars)) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; }
+    }
+}
+const busyErr = () => Object.assign(new Error('{"error":{"code":503,"status":"UNAVAILABLE","message":"high demand"}}'), { status: 503 });
+
+test('a key-specific error (model not available for this key) moves on to the next key', async () => {
+    const c = setup();
+    fake.setScript([Object.assign(new Error('models/x is no longer available to new users'), { status: 404 }), { text: 'ok' }]);
+    const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+    assert.equal(r.finalReply, 'ok');
+    assert.equal(fake.requests.length, 2);
+    assert.notEqual(fake.requests[0].apiKey, fake.requests[1].apiKey);
+});
+
+test('the paid fallback is NOT used when a free key works', async () => {
+    await withEnv({ FALLBACK_API_KEY: 'paid-key', FALLBACK_MODEL: 'paid-model' }, async () => {
+        const c = setup();
+        fake.setScript([busyErr(), { text: 'ok' }]);
+        const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(r.finalReply, 'ok');
+        assert.equal(r.usedPaidKey, false);
+        assert.ok(fake.requests.every(q => q.apiKey !== 'paid-key'));
+    });
+});
+
+test('GEMINI_MODEL list: overloaded first model is skipped for the cheaper free model before paying', async () => {
+    await withEnv({ GEMINI_MODEL: 'test-model,lite-model', FALLBACK_API_KEY: 'paid-key', FALLBACK_MODEL: 'paid-model' }, async () => {
+        const c = setup();
+        fake.setScript([busyErr(), busyErr(), busyErr(), { text: 'paid ok' }]);
+        const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(r.finalReply, 'paid ok');
+        assert.equal(r.usedPaidKey, true);
+        const seq = fake.requests.map(q => `${q.apiKey === 'paid-key' ? 'paid' : 'free'}/${q.model}`);
+        // test-model is skipped after one 503 (another free model exists); both free keys get
+        // a go on lite-model before the paid fallback is touched.
+        assert.deepEqual(seq, ['free/test-model', 'free/lite-model', 'free/lite-model', 'paid/paid-model']);
+    });
+});
+
+test('fallback slot: base URL picks the provider; later turns stay on the fallback', async () => {
+    await withEnv({ FALLBACK_API_KEY: 'velona-key', FALLBACK_BASE_URL: 'https://velona.in/v1', FALLBACK_MODEL: 'qwen/test' }, async () => {
+        const c = setup();
+        fake.setScript([busyErr(), busyErr(), busyErr(), { calls: [{ name: 'logExpense', args: logArgs(40) }] }, {}]);
+        const r = await gemini.processExpenseMessage('40 chai', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(r.usedPaidKey, true);
+        assert.deepEqual(fake.requests.map(q => q.provider), ['gemini', 'gemini', 'gemini', 'openai', 'openai']);
+        assert.deepEqual(fake.requests.slice(3).map(q => `${q.apiKey}/${q.model}`), ['velona-key/qwen/test', 'velona-key/qwen/test']);
+        assert.deepEqual(c.msgs, ['✅ Added Expense: ₹40 for Food & Dining (Want).']);
+    });
+});
+
+test('several fallback keys: an out-of-balance key moves on to the next one', async () => {
+    await withEnv({ FALLBACK_API_KEY: 'velona-1,velona-2', FALLBACK_BASE_URL: 'https://velona.in/v1', FALLBACK_MODEL: 'qwen/test' }, async () => {
+        const c = setup();
+        const noBalance = Object.assign(new Error('Insufficient balance (HTTP 402)'), { status: 402 });
+        fake.setScript([busyErr(), busyErr(), busyErr(), noBalance, { text: 'second key ok' }]);
+        const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(r.finalReply, 'second key ok');
+        assert.deepEqual(fake.requests.map(q => q.apiKey).slice(3), ['velona-1', 'velona-2']);
+    });
+});
+
+test('no fallback configured: only the primary keys are used', async () => {
+    const c = setup();
+    fake.setScript([busyErr(), busyErr(), busyErr(), busyErr()]);
+    const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+    assert.match(r.error, /busy/);
+    assert.ok(fake.requests.every(q => q.apiKey.startsWith('key-')));
+});
+
+test('quota errors (per key) still try every free key before paying', async () => {
+    await withEnv({ FALLBACK_API_KEY: 'paid-key', FALLBACK_MODEL: 'paid-model' }, async () => {
+        const c = setup();
+        const quota = () => Object.assign(new Error('RESOURCE_EXHAUSTED: quota'), { status: 429 });
+        fake.setScript([quota(), { text: 'free ok' }]);
+        const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(r.finalReply, 'free ok');
+        assert.equal(r.usedPaidKey, false);
+        assert.equal(fake.requests.length, 2);
+        assert.notEqual(fake.requests[0].apiKey, fake.requests[1].apiKey);
+    });
+});
+
+test('once the paid key was needed, later agent turns of the same message go straight to it', async () => {
+    await withEnv({ FALLBACK_API_KEY: 'paid-key', FALLBACK_MODEL: 'paid-model' }, async () => {
+        const c = setup();
+        fake.setScript([busyErr(), busyErr(), busyErr(), { calls: [{ name: 'logExpense', args: logArgs(30) }] }, { text: '' }]);
+        await gemini.processExpenseMessage('30 tea', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(fake.requests.at(-1).apiKey, 'paid-key');
+        assert.equal(fake.requests.at(-2).apiKey, 'paid-key');
+        assert.equal(fake.requests.length, 5);
+    });
+});
+
+test('a hanging request is cut off by the per-request timeout and the next key is tried', async () => {
+    await withEnv({ GEMINI_REQUEST_TIMEOUT_MS: '2000' }, async () => {
+        const c = setup();
+        fake.setScript([() => new Promise(() => {}), { text: 'ok' }]);
+        const started = Date.now();
+        const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send });
+        assert.equal(r.finalReply, 'ok');
+        assert.ok(Date.now() - started < 4000, `took ${Date.now() - started}ms`);
+    });
+});
+
+test('slow free keys cannot eat the time reserved for the paid key', async () => {
+    await withEnv({ FALLBACK_API_KEY: 'paid-key', FALLBACK_MODEL: 'paid-model', GEMINI_REQUEST_TIMEOUT_MS: '60000', FALLBACK_RESERVE_MS: '3000' }, async () => {
+        const c = setup();
+        const hang = () => new Promise(() => {});
+        fake.setScript([hang, { text: 'paid ok' }]);
+        const started = Date.now();
+        const r = await gemini.processExpenseMessage('hi', SHEET, { chatId: 1, sendTelegramReply: c.send, timeBudgetMs: 6000 });
+        assert.equal(r.finalReply, 'paid ok');
+        assert.equal(fake.requests.length, 2);
+        assert.equal(fake.requests.at(-1).apiKey, 'paid-key');
+        assert.ok(Date.now() - started < 6000, `took ${Date.now() - started}ms`);
+    });
 });
 
 test('time budget stops retrying instead of exceeding the webhook timeout', async () => {
@@ -117,6 +241,19 @@ test('a throwing tool does not crash the loop; error is fed back to the model', 
     assert.equal(r.success, true);
     assert.equal(r.finalReply, 'Sorry, could not read.');
     assert.ok(fake.requests[1].contents.at(-1).parts[0].functionResponse.response.error);
+});
+
+test('a tool call with empty arguments is bounced back to the model without messaging the user', async () => {
+    const c = setup();
+    fake.setScript([
+        { calls: [{ name: 'logBikeEvent', args: {} }] },
+        { calls: [{ name: 'logBikeEvent', args: { event_type: 'fuel', money: 500, odo: 1200, description: 'fuel' } }] },
+        {}
+    ]);
+    await gemini.processExpenseMessage('500 petrol odo 1200', SHEET, { chatId: 9, sendTelegramReply: c.send, bikeSpreadsheetId: BIKE, messageId: 202 });
+    assert.equal(c.msgs.length, 1, c.msgs.join('\n'));
+    assert.match(c.msgs[0], /Fuel expense saved/);
+    assert.match(fake.requests[1].contents.at(-1).parts[0].functionResponse.response.error, /Missing required arguments: event_type, description/);
 });
 
 test('unknown tool names are answered with an error, not a crash', async () => {
