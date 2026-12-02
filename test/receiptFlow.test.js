@@ -262,6 +262,28 @@ test('Cancel discards; old cards are retired; stale buttons say closed', async (
     assert.equal(await r.getPendingReceipt(CHAT), null);
 });
 
+test('quick taps on a card that has not refreshed yet combine instead of undoing each other', async () => {
+    reset();
+    flow._memoryFriends.set(CHAT, ['Rahul', 'Priya', 'Aman']);
+    await photo();
+    await tap('Split by item');
+    const people = card();
+    // three taps on the same (stale) people card
+    await tap('⬜ Rahul', people);
+    await tap('⬜ Priya', people);
+    await tap('⬜ Aman', people);
+    assert.deepEqual(card().buttons.slice(0, 4).map(b => b.text), ['✅ You', '✅ Rahul', '✅ Priya', '✅ Aman']);
+    await tap('Continue');
+    const item = card();
+    await tap('✅ Rahul', item);
+    await tap('✅ Priya', item);
+    await tap('✅ Aman', item);
+    assert.match(card().text, /Only: You/, 'all three removals applied');
+    // removing the last person from a stale card is refused at apply time
+    await tap('✅ You', item);
+    assert.match(card().text, /Only: You/);
+});
+
 test('parallel taps on different items both stick (optimistic concurrency)', async () => {
     reset();
     flow._memoryFriends.set(CHAT, ['Rahul']);

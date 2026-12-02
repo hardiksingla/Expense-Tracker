@@ -294,13 +294,22 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         assert.match(lastText(), /Added Expense: ₹50/);
         assert.equal(monthRows().length, 3);
 
+        const db = mongoose.connection.db;
+        const processedBefore = await db.collection('processedupdates').countDocuments();
+        const userBefore = await User.findOne({ chatId: 42 }).lean();
         await tap('Split by item');
+        assert.equal(await db.collection('processedupdates').countDocuments(), processedBefore, 'taps skip the dedupe write');
+        assert.equal((await User.findOne({ chatId: 42 }).lean()).messageCount, userBefore.messageCount, 'taps skip the user update');
         await tap('Add person');
         middleware._resetMiddlewareState(); // later taps may land on another serverless instance
         await sendUpdate('Rahul, priya', { chatId: 42 });
         assert.match(tg.lastCard().text, /Who shared this bill/);
         await tap('Continue');
+        // Another instance changes the receipt behind this instance's cache: the next tap must
+        // notice (revision check), re-read MongoDB and apply on top of the newer version.
+        await db.collection('pendingreceipts').updateOne({ _id: 42 }, { $set: { 'receipt.session.assign.4': 1 }, $inc: { 'receipt.session.rev': 1 } });
         await tap('Only me');      // 1
+        assert.equal((await pending()).receipt.session.assign[4], 1, 'other instance\'s change kept');
         await tap('Next');
         await tap('✅ Priya');     // 2: me + rahul
         await tap('Next');

@@ -310,9 +310,10 @@ app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, asy
             spreadsheetId: req.spreadsheetId, bikeSpreadsheetId: req.bikeSpreadsheetId, dbUser: req.dbUser,
             reply: (msg) => sendTelegramReply(req.chatId, msg)
         };
-        console.log(`[Telegram] update=${req.body?.update_id} chat=${req.chatId} button=${String(callbackQuery.data || '').split(':')[2] || '?'}`);
+        const started = Date.now();
         try {
             await handleReceiptCallback(ctx);
+            console.log(`[Telegram] update=${req.body?.update_id} chat=${req.chatId} button=${String(callbackQuery.data || '').split(':')[2] || '?'} ${Date.now() - started}ms`);
         } catch (error) {
             console.error("Error handling button tap:", error);
             await answerCallbackQuery(callbackQuery.id, 'Something went wrong. Please try again.');

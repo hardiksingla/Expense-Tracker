@@ -106,8 +106,9 @@ const telegramAuthMiddleware = async (req, res, next) => {
             return res.status(200).send('Deferred: database unavailable');
         }
 
-        // Cross-instance dedupe of Telegram re-deliveries
-        if (updateId !== undefined && updateId !== null) {
+        // Cross-instance dedupe of Telegram re-deliveries. Button taps skip it: every tap sets an
+        // explicit state (re-applying one changes nothing) and the in-memory check above still applies.
+        if (!callbackQuery && updateId !== undefined && updateId !== null) {
             try {
                 const fresh = await markUpdateProcessed(updateId);
                 if (!fresh) {
@@ -120,10 +121,19 @@ const telegramAuthMiddleware = async (req, res, next) => {
             }
         }
 
-        try {
-            const update = { $inc: { messageCount: 1 }, $setOnInsert: { createdAt: new Date() } };
-            if (username) update.$set = { username }; // keep username current
-            user = await User.findOneAndUpdate({ chatId }, update, { upsert: true, returnDocument: 'after' });
+        // Button taps arrive in quick bursts and Telegram delivers them one at a time, so each DB
+        // round trip is felt. Only the taps that write to the sheet (log / undo / all mine) need
+        // the user's sheet settings; every other tap skips the lookup entirely.
+        const tapNeedsUser = callbackQuery && /^r:[^:]+:(ok|un|mine)(:|$)/.test(String(callbackQuery.data || ''));
+        if (!callbackQuery || tapNeedsUser) try {
+            if (callbackQuery) {
+                // A tap: read-only lookup (no message count / username update).
+                user = await User.findOne({ chatId }).lean();
+            } else {
+                const update = { $inc: { messageCount: 1 }, $setOnInsert: { createdAt: new Date() } };
+                if (username) update.$set = { username }; // keep username current
+                user = await User.findOneAndUpdate({ chatId }, update, { upsert: true, returnDocument: 'after' });
+            }
             if (user) {
                 if (user.spreadsheetId) spreadsheetId = user.spreadsheetId;
                 if (user.bikeSpreadsheetId) bikeSpreadsheetId = user.bikeSpreadsheetId;
