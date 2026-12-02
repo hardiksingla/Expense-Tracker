@@ -277,8 +277,8 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         assert.equal(monthRows(), 2, 'nothing logged yet');
         assert.ok(await mongoose.connection.db.collection('pendingreceipts').findOne({ _id: 42 }), 'stored in MongoDB for the next message');
 
-        // a normal expense while the receipt is waiting still goes to the expense AI
-        fakeAI.setScript([{ calls: [{ name: 'logExpense', args: { is_error: false, error_message: '', amount: 50, category: 'Food & Dining', subcategory: '', description: 'tea', merchant: '', payment_method: 'UPI', need_want: 'Want', date: formatISTDate() } }] }]);
+        // a normal expense while the receipt is waiting: the AI says "not a split", then the expense AI logs it
+        fakeAI.setScript([{ text: JSON.stringify({ is_split: false, assignments: [] }) }, { calls: [{ name: 'logExpense', args: { is_error: false, error_message: '', amount: 50, category: 'Food & Dining', subcategory: '', description: 'tea', merchant: '', payment_method: 'UPI', need_want: 'Want', date: formatISTDate() } }] }]);
         await sendUpdate('50 tea', { chatId: 42 });
         assert.match(lastText(), /Added Expense: ₹50/);
 

@@ -186,16 +186,70 @@ test('flow: split reply logs only your share as one expense and reports the othe
 });
 
 test('flow: without a pending receipt, or for normal expenses, the expense AI handles the message', async () => {
+    fake.setScript([]);
     assert.equal(await r.maybeHandleSplitReply(flowCtx('1 me 2 all').ctx), false);
+    assert.equal(fake.requests.length, 0, 'no AI call when no receipt is waiting');
     await r.savePendingReceipt(55, RECEIPT);
+    const notSplit = { text: JSON.stringify({ is_split: false, assignments: [] }) };
+    fake.setScript([notSplit, notSplit, notSplit]);
     assert.equal(await r.maybeHandleSplitReply(flowCtx('50 tea').ctx), false);
     assert.equal(await r.maybeHandleSplitReply(flowCtx('2 samosa 3 chai').ctx), false);
     assert.equal(await r.maybeHandleSplitReply(flowCtx('spent 200 on lunch').ctx), false);
+    assert.equal(fake.requests.length, 3, 'the AI decided each one is not a split');
+    assert.match(fake.requests[0].config.systemInstruction, /is_split/);
     assert.ok(await r.getPendingReceipt(55), 'still waiting for the split');
+});
+
+test('flow: a split in any wording is understood while the receipt is recent (the production bug)', async () => {
+    fakeSheets.reset();
+    fakeSheets.createBook(SHEET, { [getMonthSheetName()]: [EXPENSE_HEADERS] });
+    await r.savePendingReceipt(55, RECEIPT);
+    // lead-in text + names-first: the strict parser can't read it, and it is not a Telegram reply
+    fake.setScript([{ text: JSON.stringify({ is_split: true, assignments: [
+        { item: 1, people: ['me'] }, { item: 2, people: ['me', 'Tarush'] }, { item: 3, people: ['Tarush', 'Nimish'] },
+        { item: 4, people: ['all'] }, { item: 5, people: ['me'] }] }) }]);
+    const { ctx, replies } = flowCtx('ok so here is the split: me had paneer and brownie, naan me+tarush, pizza tarush nimish, coke everyone');
+    assert.equal(await r.maybeHandleSplitReply(ctx), true);
+    assert.match(replies[0], /Your share: ₹495\.00/);
+    assert.equal(fakeSheets.rows(SHEET, getMonthSheetName()).length, 2);
+});
+
+test('flow: an old receipt (over 6h) does not send every message to the AI', async () => {
+    r._memoryStore.set(55, { receipt: RECEIPT, at: Date.now() - 7 * 60 * 60 * 1000 });
+    fake.setScript([]);
+    assert.equal(await r.maybeHandleSplitReply(flowCtx('here is the split: tarush had pizza').ctx), false);
+    assert.equal(fake.requests.length, 0);
+    // ...but a complete numbered split, or a Telegram reply to the receipt, still works
+    const replyTo = { from: { is_bot: true }, text: '🧾 Receipt – Cafe Blue' };
+    fake.setScript([{ text: JSON.stringify({ is_split: true, assignments: [1, 2, 3, 4, 5].map(i => ({ item: i, people: ['me'] })) }) }]);
+    const f = flowCtx('all mine', { replyTo });
+    assert.equal(await r.maybeHandleSplitReply(f.ctx), true);
+    assert.match(f.replies[0], /Your share: ₹1100\.00/);
+});
+
+test('flow: AI outage while a receipt waits: split-looking text gets an error, other text goes on', async () => {
+    await r.savePendingReceipt(55, RECEIPT);
+    const busy = Object.assign(new Error('UNAVAILABLE'), { status: 503 });
+    fake.setScript(Array(12).fill(busy));
+    let f = flowCtx('1 me 2 all');
+    assert.equal(await r.maybeHandleSplitReply(f.ctx), true);
+    assert.match(f.replies[0], /busy[\s\S]*receipt is still open/);
+    fake.setScript(Array(12).fill(busy));
+    assert.equal(await r.maybeHandleSplitReply(flowCtx('spent 200 on lunch').ctx), false);
+});
+
+test('"all except X" in the strict parser and from the AI', async () => {
+    const parsed = r.parseSplitText('1 all except nimish, 2 tarush and nimish, 3-5 me', 5);
+    const { perItem } = r.resolveAssignments(parsed.assignments, 5);
+    assert.deepEqual(keysOf(perItem[0]), ['me', 'tarush']);
+    fake.setScript([{ text: JSON.stringify({ is_split: true, assignments: [{ item: 1, people: ['all'], exclude: ['Tarush'] }, { item: 2, people: ['Tarush', 'Nimish'] }] }) }]);
+    const ai = await r.parseSplitWithAI('x', RECEIPT.items.slice(0, 2));
+    assert.deepEqual(keysOf(r.resolveAssignments(ai.assignments, 2).perItem[0]), ['me', 'nimish']);
 });
 
 test('flow: partial split asks for the missing items and keeps the receipt open', async () => {
     await r.savePendingReceipt(55, RECEIPT);
+    fake.setScript([{ text: JSON.stringify({ is_split: true, assignments: [{ item: 1, people: ['me'] }, { item: 2, people: ['me', 'tarush'] }] }) }]);
     const { ctx, replies } = flowCtx('1 me 2 me and tarush');
     assert.equal(await r.maybeHandleSplitReply(ctx), true);
     assert.match(replies[0], /still need to know who had:\n3\. Pizza\n4\. Coke\n5\. Brownie/);
