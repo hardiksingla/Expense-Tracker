@@ -214,6 +214,32 @@ test('flow: a split in any wording is understood while the receipt is recent (th
     assert.equal(fakeSheets.rows(SHEET, getMonthSheetName()).length, 2);
 });
 
+test('flow: AI says "not a split" for a message about splitting -> asks again explicitly (2nd production bug)', async () => {
+    fakeSheets.reset();
+    fakeSheets.createBook(SHEET, { [getMonthSheetName()]: [EXPENSE_HEADERS] });
+    await r.savePendingReceipt(55, RECEIPT);
+    fake.setScript([
+        { text: JSON.stringify({ is_split: false, assignments: [] }) },
+        { text: JSON.stringify({ is_split: true, assignments: [1, 2, 3, 4, 5].map(i => ({ item: i, people: ['me', 'Tarush'] })) }) }
+    ]);
+    const { ctx, replies } = flowCtx('split the whole bill equally between me and tarush');
+    assert.equal(await r.maybeHandleSplitReply(ctx), true);
+    assert.equal(fake.requests.length, 2);
+    assert.match(fake.requests[1].contents[0].parts[0].text, /This message IS the user's split/);
+    assert.match(replies[0], /Your share: ₹550\.00/);
+    assert.match(replies[0], /Tarush: \*\*₹550\.00\*\*/);
+});
+
+test('flow: a split-sounding message the AI still cannot map is never logged as an expense', async () => {
+    await r.savePendingReceipt(55, RECEIPT);
+    const no = { text: JSON.stringify({ is_split: false, assignments: [] }) };
+    fake.setScript([no, no]);
+    const { ctx, replies } = flowCtx('we will share this bill later');
+    assert.equal(await r.maybeHandleSplitReply(ctx), true, 'handled here, not passed to the expense AI');
+    assert.match(replies[0], /couldn't work out who had which item/);
+    assert.ok(await r.getPendingReceipt(55));
+});
+
 test('flow: an old receipt (over 6h) does not send every message to the AI', async () => {
     r._memoryStore.set(55, { receipt: RECEIPT, at: Date.now() - 7 * 60 * 60 * 1000 });
     fake.setScript([]);
@@ -291,6 +317,6 @@ test('the receipt prompt lists items, charges, total and how to reply', () => {
     assert.match(msg, /2\. Naan ×2 – ₹100\.00/);
     assert.match(msg, /Tax & charges: ₹100\.00/);
     assert.match(msg, /\*\*Total: ₹1100\.00\*\*/);
-    assert.match(msg, /`1 me, 2 me and tarush, 3-5 all`/);
+    assert.match(msg, /`1 me, 2 me and rahul, 3-5 all`/);
     assert.equal(r.isReplyToReceipt({ from: { is_bot: true }, text: msg.replace(/\*\*/g, '') }), true);
 });

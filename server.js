@@ -103,7 +103,7 @@ const HELP_MESSAGE = `🤖 **What I can do**
 
 Just type an expense, e.g. "150 lunch" or "spent 25 on tea and 45 on samosa".
 Ask questions, e.g. "how much did I spend on food this week?"
-📸 Send a photo of a bill to split it with friends: I list the items, you reply "1 me, 2 me and tarush, 3 all", and I log your share and tell you what the others owe.
+📸 Send a photo of a bill to split it with friends: I list the items, you reply "1 me, 2 me and rahul, 3 all", and I log your share and tell you what the others owe.
 
 **Commands**
 /today – today's total
@@ -294,7 +294,7 @@ async function routeTelegramText(ctx) {
         if (!ctx.spreadsheetId) return ctx.reply(NO_EXPENSE_SHEET_MSG);
         return handleReceiptPhoto(ctx, ctx.receiptFile);
     }
-    // "1 me, 2 me and tarush, 3 all" after a receipt photo
+    // "1 me, 2 me and rahul, 3 all" after a receipt photo
     if (ctx.spreadsheetId && await maybeHandleSplitReply(ctx)) return;
     return handleFreeText(ctx);
 }
