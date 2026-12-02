@@ -101,8 +101,16 @@ const processedUpdateSchema = new mongoose.Schema({
     createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 48 }
 }, { versionKey: false });
 
+// Receipt photo read by the AI and waiting for the user's "who had what" reply (one per chat).
+const pendingReceiptSchema = new mongoose.Schema({
+    _id: { type: Number }, // chatId
+    receipt: { type: mongoose.Schema.Types.Mixed, required: true },
+    createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 }
+}, { versionKey: false });
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 const ProcessedUpdate = mongoose.models.ProcessedUpdate || mongoose.model('ProcessedUpdate', processedUpdateSchema);
+const PendingReceipt = mongoose.models.PendingReceipt || mongoose.model('PendingReceipt', pendingReceiptSchema);
 
 /**
  * Records a Telegram update id. Returns true if this is the first time we see it,
@@ -118,4 +126,4 @@ async function markUpdateProcessed(updateId) {
     }
 }
 
-module.exports = { connectDB, isDbConfigured, markUpdateProcessed, User, ProcessedUpdate };
+module.exports = { connectDB, isDbConfigured, markUpdateProcessed, User, ProcessedUpdate, PendingReceipt };

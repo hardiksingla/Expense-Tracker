@@ -4,10 +4,14 @@ const realFetch = globalThis.fetch;
 
 function installTelegramStub() {
     const sent = [];
-    const state = { failNextWith400: 0, failAll: false };
+    const state = { failNextWith400: 0, failAll: false, fileBytes: Buffer.from('fake-jpeg-bytes') };
     globalThis.fetch = async (url, opts = {}) => {
         const u = String(url);
         if (!u.startsWith('https://api.telegram.org/')) return realFetch(url, opts);
+        if (u.startsWith('https://api.telegram.org/file/')) {
+            sent.push({ method: 'downloadFile', body: { url: u } });
+            return new Response(state.fileBytes, { status: 200 });
+        }
         const method = u.split('/').pop();
         const body = opts.body ? JSON.parse(opts.body) : {};
         sent.push({ method, body });
@@ -18,7 +22,8 @@ function installTelegramStub() {
             state.failNextWith400--;
             return new Response(JSON.stringify({ ok: false, description: "Bad Request: can't parse entities" }), { status: 400 });
         }
-        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        const result = method === 'getFile' ? { file_id: body.file_id, file_path: `photos/${body.file_id}.jpg`, file_size: state.fileBytes.length } : {};
+        return new Response(JSON.stringify({ ok: true, result }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     };
     return {
         sent,

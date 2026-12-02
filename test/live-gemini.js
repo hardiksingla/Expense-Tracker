@@ -18,6 +18,23 @@ const msgs = [];
 const send = async (chatId, text) => { msgs.push(text); console.log(`  [telegram] ${text.replace(/\n/g, ' | ')}`); };
 const run = (text, extra = {}) => processExpenseMessage(text, 'live-personal', { chatId: 1, sendTelegramReply: send, ...extra });
 
+/** A tiny one-page PDF receipt (Gemini reads PDFs natively), so no image files are needed. */
+function makeReceiptPdf() {
+    const lines = ['CAFE BLUE', 'Date: 2026-11-28', '', '1  Paneer Tikka      x1    300.00', '2  Butter Naan       x2    100.00',
+        '3  Farmhouse Pizza   x1    400.00', '4  Coke              x3    150.00', '5  Brownie           x1     50.00', '',
+        'Subtotal                  1000.00', 'CGST 5%                     50.00', 'SGST 5%                     50.00', 'GRAND TOTAL               1100.00'];
+    const text = lines.map((l, i) => `BT /F1 12 Tf 50 ${780 - i * 18} Td (${l}) Tj ET`).join('\n');
+    const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+        `<< /Length ${text.length} >>\nstream\n${text}\nendstream`, '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>'];
+    let pdf = '%PDF-1.4\n';
+    const offsets = objs.map((o, i) => { const at = pdf.length; pdf += `${i + 1} 0 obj\n${o}\nendobj\n`; return at; });
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('')}`;
+    pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return Buffer.from(pdf, 'latin1');
+}
+
 (async () => {
     console.log('1. chat (no tools)');
     let r = await run('Hi there, how are you?');
@@ -48,6 +65,17 @@ const run = (text, extra = {}) => processExpenseMessage(text, 'live-personal', {
     r = await run('500 petrol odo 1200', { bikeSpreadsheetId: 'live-bike', messageId: 99 });
     assert.equal(r.finalReply, null, JSON.stringify(r));
     assert.ok(msgs.some(m => m.includes('Fuel expense saved') && m.includes('500')), msgs.join('\n'));
+
+    console.log('7. receipt (PDF) -> items -> split');
+    const { extractReceipt, parseSplitText, resolveAssignments, computeSplit } = require('../lib/receipts');
+    const out = await extractReceipt(makeReceiptPdf(), 'application/pdf');
+    assert.ok(out.receipt, JSON.stringify(out));
+    console.log(`  [receipt] ${JSON.stringify(out.receipt)}`);
+    assert.equal(out.receipt.items.length, 5);
+    assert.equal(out.receipt.total, 1100);
+    const parsed = parseSplitText('1 - me 2 - me and tarush 3- tarush and nimish 4 all 5 me', 5);
+    const shares = computeSplit(out.receipt, resolveAssignments(parsed.assignments, 5).perItem).shares;
+    assert.deepEqual(shares.map(x => [x.key, x.amount]), [['me', 495], ['tarush', 330], ['nimish', 275]]);
 
     console.log('\n✅ Live Gemini smoke test passed');
 })().catch(err => { console.error('❌ Live test failed:', err); process.exit(1); });

@@ -14,6 +14,7 @@ const {
 const { telegramAuthMiddleware, verifyTelegramWebhook } = require('./telegramMiddleware');
 const { sendTelegramReply, sendChatAction, registerBotCommands } = require('./lib/telegram');
 const { isValidISODate } = require('./lib/time');
+const { pickReceiptFile, handleReceiptPhoto, maybeHandleSplitReply, cancelPendingReceipt } = require('./lib/receipts');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -102,6 +103,7 @@ const HELP_MESSAGE = `🤖 **What I can do**
 
 Just type an expense, e.g. "150 lunch" or "spent 25 on tea and 45 on samosa".
 Ask questions, e.g. "how much did I spend on food this week?"
+📸 Send a photo of a bill to split it with friends: I list the items, you reply "1 me, 2 me and tarush, 3 all", and I log your share and tell you what the others owe.
 
 **Commands**
 /today – today's total
@@ -110,6 +112,7 @@ Ask questions, e.g. "how much did I spend on food this week?"
 /overview [month] – category breakdown (e.g. /overview October)
 /last – show the last expense
 /undo – delete the last expense
+/cancel – discard a receipt waiting to be split
 /dashboard – link to the web dashboard
 /revoke – sign out all dashboard links
 /status – show linked spreadsheets
@@ -249,6 +252,7 @@ const sheetCommands = {
     }
 };
 sheetCommands['/refreshfuelprices'] = sheetCommands['/refreshfuel'];
+sheetCommands['/cancel'] = cancelPendingReceipt;
 
 async function handleFreeText(ctx) {
     await sendChatAction(ctx.chatId, 'typing');
@@ -285,25 +289,38 @@ async function routeTelegramText(ctx) {
     }
 
     if (command && sheetCommands[command]) return sheetCommands[command](ctx);
+
+    if (ctx.receiptFile) {
+        if (!ctx.spreadsheetId) return ctx.reply(NO_EXPENSE_SHEET_MSG);
+        return handleReceiptPhoto(ctx, ctx.receiptFile);
+    }
+    // "1 me, 2 me and tarush, 3 all" after a receipt photo
+    if (ctx.spreadsheetId && await maybeHandleSplitReply(ctx)) return;
     return handleFreeText(ctx);
 }
 
 // Telegram Webhook endpoint
 app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, async (req, res) => {
     const msgObj = req.body?.message;
-    const text = msgObj?.text;
+    const receiptFile = pickReceiptFile(msgObj);
+    const caption = receiptFile ? (msgObj.caption || '') : '';
+    const text = msgObj?.text || caption;
     const { chatId } = req;
 
-    if (!text) {
+    if (!text && !receiptFile) {
         return res.status(200).send('Ignored: No text');
     }
 
-    console.log(`[Telegram] update=${req.body?.update_id} chat=${chatId} user=${req.username} len=${text.length}`);
+    console.log(`[Telegram] update=${req.body?.update_id} chat=${chatId} user=${req.username} len=${text.length}${receiptFile ? ' +receipt' : ''}`);
 
-    const { command, args } = parseCommand(text);
+    // A photo caption is never treated as a command (it is the split, e.g. "1 me, 2 all")
+    const { command, args } = receiptFile ? { command: null, args: [] } : parseCommand(text);
     const ctx = {
         req,
         text,
+        caption,
+        receiptFile,
+        replyTo: msgObj.reply_to_message,
         command,
         args,
         chatId,
