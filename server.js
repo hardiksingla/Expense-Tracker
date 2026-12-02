@@ -14,7 +14,9 @@ const {
 const { telegramAuthMiddleware, verifyTelegramWebhook } = require('./telegramMiddleware');
 const { sendTelegramReply, sendChatAction, registerBotCommands } = require('./lib/telegram');
 const { isValidISODate } = require('./lib/time');
-const { pickReceiptFile, handleReceiptPhoto, maybeHandleSplitReply, cancelPendingReceipt } = require('./lib/receipts');
+const { pickReceiptFile } = require('./lib/receipts');
+const { handleReceiptPhoto, handleReceiptText, handleReceiptCallback, cancelPendingReceipt } = require('./lib/receiptFlow');
+const { answerCallbackQuery } = require('./lib/telegram');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -103,7 +105,7 @@ const HELP_MESSAGE = `🤖 **What I can do**
 
 Just type an expense, e.g. "150 lunch" or "spent 25 on tea and 45 on samosa".
 Ask questions, e.g. "how much did I spend on food this week?"
-📸 Send a photo of a bill to split it with friends: I list the items, you reply "1 me, 2 me and rahul, 3 all", and I log your share and tell you what the others owe.
+📸 Send a photo of a bill to split it with friends: tap who had what (or type "1 me, 2 me and rahul, 3 all"), and I log your share and tell you what the others owe.
 
 **Commands**
 /today – today's total
@@ -295,12 +297,29 @@ async function routeTelegramText(ctx) {
         return handleReceiptPhoto(ctx, ctx.receiptFile);
     }
     // "1 me, 2 me and rahul, 3 all" after a receipt photo
-    if (ctx.spreadsheetId && await maybeHandleSplitReply(ctx)) return;
+    if (ctx.spreadsheetId && await handleReceiptText(ctx)) return;
     return handleFreeText(ctx);
 }
 
 // Telegram Webhook endpoint
 app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, async (req, res) => {
+    const callbackQuery = req.body?.callback_query;
+    if (callbackQuery) {
+        const ctx = {
+            req, chatId: req.chatId, callbackQuery, username: req.username,
+            spreadsheetId: req.spreadsheetId, bikeSpreadsheetId: req.bikeSpreadsheetId, dbUser: req.dbUser,
+            reply: (msg) => sendTelegramReply(req.chatId, msg)
+        };
+        console.log(`[Telegram] update=${req.body?.update_id} chat=${req.chatId} button=${String(callbackQuery.data || '').split(':')[2] || '?'}`);
+        try {
+            await handleReceiptCallback(ctx);
+        } catch (error) {
+            console.error("Error handling button tap:", error);
+            await answerCallbackQuery(callbackQuery.id, 'Something went wrong. Please try again.');
+        }
+        return res.status(200).send('Telegram callback processed');
+    }
+
     const msgObj = req.body?.message;
     const receiptFile = pickReceiptFile(msgObj);
     const caption = receiptFile ? (msgObj.caption || '') : '';

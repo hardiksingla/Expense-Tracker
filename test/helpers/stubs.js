@@ -5,6 +5,7 @@ const realFetch = globalThis.fetch;
 function installTelegramStub() {
     const sent = [];
     const state = { failNextWith400: 0, failAll: false, fileBytes: Buffer.from('fake-jpeg-bytes') };
+    let nextMessageId = 1000;
     globalThis.fetch = async (url, opts = {}) => {
         const u = String(url);
         if (!u.startsWith('https://api.telegram.org/')) return realFetch(url, opts);
@@ -22,7 +23,9 @@ function installTelegramStub() {
             state.failNextWith400--;
             return new Response(JSON.stringify({ ok: false, description: "Bad Request: can't parse entities" }), { status: 400 });
         }
-        const result = method === 'getFile' ? { file_id: body.file_id, file_path: `photos/${body.file_id}.jpg`, file_size: state.fileBytes.length } : {};
+        const result = method === 'getFile' ? { file_id: body.file_id, file_path: `photos/${body.file_id}.jpg`, file_size: state.fileBytes.length }
+            : method === 'sendMessage' ? { message_id: ++nextMessageId } : {};
+        if (method === 'sendMessage') body._messageId = result.message_id;
         return new Response(JSON.stringify({ ok: true, result }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     };
     return {
@@ -30,6 +33,25 @@ function installTelegramStub() {
         state,
         messages: () => sent.filter(s => s.method === 'sendMessage').map(s => s.body),
         texts: () => sent.filter(s => s.method === 'sendMessage').map(s => s.body.text),
+        /** Latest content of every message that has buttons: sendMessage + later editMessageText. */
+        cards: () => {
+            const byId = new Map();
+            for (const s of sent) {
+                if (s.method === 'sendMessage' && s.body.reply_markup?.inline_keyboard) byId.set(s.body._messageId, { id: s.body._messageId, ...s.body });
+                if (s.method === 'editMessageText') byId.set(s.body.message_id, { id: s.body.message_id, ...s.body });
+                if (s.method === 'editMessageReplyMarkup' && byId.has(s.body.message_id)) byId.get(s.body.message_id).reply_markup = s.body.reply_markup;
+            }
+            return [...byId.values()];
+        },
+        /** Text + flat list of buttons ({text, data}) of the most recently sent/edited card. */
+        lastCard: () => {
+            const last = [...sent].reverse().find(s => (s.method === 'sendMessage' && s.body.reply_markup?.inline_keyboard) || s.method === 'editMessageText');
+            if (!last) return null;
+            const id = last.body._messageId ?? last.body.message_id;
+            const buttons = (last.body.reply_markup?.inline_keyboard || []).flat().map(b => ({ text: b.text, data: b.callback_data }));
+            return { id, text: last.body.text, buttons };
+        },
+        toasts: () => sent.filter(s => s.method === 'answerCallbackQuery').map(s => s.body.text),
         clear: () => { sent.length = 0; state.failNextWith400 = 0; state.failAll = false; },
         restore: () => { globalThis.fetch = realFetch; }
     };

@@ -67,13 +67,16 @@ function findEnvValue(key) {
 
 const telegramAuthMiddleware = async (req, res, next) => {
     const payload = req.body;
-    const msgObj = payload?.message;
+    // Button taps (inline keyboards) arrive as callback_query; the tapping user is cq.from.
+    const callbackQuery = payload?.callback_query;
+    const msgObj = payload?.message || callbackQuery?.message;
     if (!msgObj) {
         return res.status(200).send('Ignored: No message object');
     }
 
-    const username = msgObj.from?.username;
-    const rawChatId = msgObj.chat?.id || msgObj.from?.id;
+    const from = callbackQuery ? callbackQuery.from : msgObj.from;
+    const username = from?.username;
+    const rawChatId = msgObj.chat?.id || from?.id;
     if (!rawChatId) {
         return res.status(200).send('Ignored: No chatId');
     }
@@ -153,7 +156,8 @@ const telegramAuthMiddleware = async (req, res, next) => {
     if (!bikeSpreadsheetId && username) bikeSpreadsheetId = findEnvValue(`${username}_BIKE_SPREADSHEET_ID`);
     if (!bikeSpreadsheetId && process.env.BIKE_SPREADSHEET_ID) bikeSpreadsheetId = process.env.BIKE_SPREADSHEET_ID;
 
-    const limited = isRateLimited(chatId);
+    // Button taps are cheap (no AI) and come in quick bursts while splitting a bill: not rate limited.
+    const limited = callbackQuery ? null : isRateLimited(chatId);
     if (limited) {
         if (!limited.warned) {
             limited.warned = true;

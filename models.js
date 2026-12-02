@@ -91,7 +91,8 @@ const userSchema = new mongoose.Schema({
     bikeSpreadsheetId: { type: String, required: false }, // Dedicated spreadsheet for Triumph Speed 400 tracker
     createdAt: { type: Date, default: Date.now },
     messageCount: { type: Number, default: 0 },
-    tokenVersion: { type: Number, default: 0 } // bump to invalidate all dashboard links
+    tokenVersion: { type: Number, default: 0 }, // bump to invalidate all dashboard links
+    friends: { type: [String], default: undefined } // people recently split bills with (quick buttons)
 });
 
 // Telegram update ids we've already handled - shared across all serverless instances.

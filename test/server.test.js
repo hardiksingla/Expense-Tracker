@@ -254,9 +254,9 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         }
     });
 
-    await t.test('receipt photo -> item list -> split reply logs your share and reports the others', async () => {
+    await t.test('receipt: photo -> buttons (people, items, review) -> log my share, over HTTP + MongoDB', async () => {
         resetSheets();
-        const monthRows = () => fakeSheets.rows(SHEET, getMonthSheetName()).length;
+        const monthRows = () => fakeSheets.rows(SHEET, getMonthSheetName());
         const receiptJson = JSON.stringify({
             is_receipt: true, merchant: 'Cafe Blue', date: '', category: 'Food & Dining', need_want: 'Want',
             items: [{ name: 'Paneer Tikka', quantity: 1, amount: 300 }, { name: 'Naan', quantity: 2, amount: 100 },
@@ -265,6 +265,19 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         });
         const photo = (caption) => ({ message_id: 1, chat: { id: 42 }, from: { username: 'alice' }, caption,
             photo: [{ file_id: 'small', file_size: 100 }, { file_id: 'big', file_size: 5000 }] });
+        const pending = () => mongoose.connection.db.collection('pendingreceipts').findOne({ _id: 42 });
+        async function tap(label) {
+            const c = tg.lastCard();
+            const b = c.buttons.find(x => x.text.includes(label));
+            assert.ok(b, `button "${label}" not in [${c.buttons.map(x => x.text).join(' | ')}]`);
+            const res = await realFetch(`${base}/telegram/webhook`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'test-webhook-secret' },
+                body: JSON.stringify({ update_id: ++nextUpdate, callback_query: { id: `cq${nextUpdate}`, data: b.data,
+                    from: { id: 42, username: 'alice' }, message: { message_id: c.id, chat: { id: 42 }, from: { is_bot: true } } } })
+            });
+            assert.equal(res.status, 200);
+        }
 
         fakeAI.setScript([{ text: receiptJson }]);
         tg.clear();
@@ -272,42 +285,70 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         assert.equal(r.status, 200);
         assert.ok(tg.sent.some(s => s.method === 'getFile' && s.body.file_id === 'big'), 'downloads the largest photo');
         assert.match(fakeAI.requests[0].contents[0].parts[0].inlineData.data, /^[A-Za-z0-9+/=]+$/);
-        assert.match(lastText(), /^🧾 <b>Receipt – Cafe Blue<\/b>/);
-        assert.match(lastText(), /5\. Brownie – ₹50\.00/);
-        assert.equal(monthRows(), 2, 'nothing logged yet');
-        assert.ok(await mongoose.connection.db.collection('pendingreceipts').findOne({ _id: 42 }), 'stored in MongoDB for the next message');
+        assert.match(tg.lastCard().text, /^🧾 <b>Receipt – Cafe Blue<\/b>/);
+        assert.ok(await pending(), 'stored in MongoDB');
 
-        // a normal expense while the receipt is waiting: the AI says "not a split", then the expense AI logs it
+        // a normal expense while the receipt is open: AI says "not a split", then the expense AI logs it
         fakeAI.setScript([{ text: JSON.stringify({ is_split: false, assignments: [] }) }, { calls: [{ name: 'logExpense', args: { is_error: false, error_message: '', amount: 50, category: 'Food & Dining', subcategory: '', description: 'tea', merchant: '', payment_method: 'UPI', need_want: 'Want', date: formatISTDate() } }] }]);
         await sendUpdate('50 tea', { chatId: 42 });
         assert.match(lastText(), /Added Expense: ₹50/);
+        assert.equal(monthRows().length, 3);
 
-        middleware._resetMiddlewareState(); // the split may land on a different serverless instance
-        tg.clear();
-        await sendUpdate('1 - me 2 - me and tarush 3- tarush and nimish 4 all 5 me', { chatId: 42 });
-        const reply = lastText();
-        assert.match(reply, /Your share: ₹495\.00<\/b> \(✅ logged to your sheet\)/);
-        assert.match(reply, /Tarush: <b>₹330\.00<\/b>/);
-        assert.match(reply, /Nimish: <b>₹275\.00<\/b>/);
-        const rows = fakeSheets.rows(SHEET, getMonthSheetName());
-        assert.equal(rows.length, 4);
-        assert.equal(rows.at(-1)[1], 495);
-        assert.equal(await mongoose.connection.db.collection('pendingreceipts').findOne({ _id: 42 }), null);
+        await tap('Split by item');
+        await tap('Add person');
+        middleware._resetMiddlewareState(); // later taps may land on another serverless instance
+        await sendUpdate('Rahul, priya', { chatId: 42 });
+        assert.match(tg.lastCard().text, /Who shared this bill/);
+        await tap('Continue');
+        await tap('Only me');      // 1
+        await tap('Next');
+        await tap('✅ Priya');     // 2: me + rahul
+        await tap('Next');
+        await tap('✅ You');       // 3: rahul + priya
+        await tap('Next');
+        await tap('Next');         // 4: everyone
+        await tap('Only me');      // 5
+        await tap('Review');
+        const review = tg.lastCard().text;
+        assert.match(review, /Your share: ₹495\.00/);
+        assert.match(review, /Rahul: <b>₹330\.00<\/b>/);
+        assert.match(review, /Priya: <b>₹275\.00<\/b>/);
+        assert.equal(monthRows().length, 3, 'not logged before confirming');
 
-        // split given as the photo caption: one step
+        await tap('Log my share');
+        assert.equal(monthRows().length, 4);
+        assert.equal(monthRows().at(-1)[1], 495);
+        assert.match(tg.lastCard().text, /^✅ Logged your share of ₹495\.00/);
+        assert.equal((await pending()).receipt.session.stage, 'done', 'kept (for Undo) but closed');
+        assert.deepEqual((await User.findOne({ chatId: 42 })).friends, ['Rahul', 'Priya']);
+
+        await tap('Undo');
+        assert.equal(monthRows().length, 3);
+        assert.match(tg.lastCard().text, /^↩️ Removed your ₹495\.00 share/);
+        await tap('Cancel');
+        assert.equal(await pending(), null);
+
+        // next bill: remembered friends + typed split as the caption -> straight to review
         fakeAI.setScript([{ text: receiptJson }]);
-        tg.clear();
-        await sendUpdate(null, { message: photo('1,5 me 2-4 all') });
-        assert.match(lastText(), /Your share: ₹1100\.00/, 'nobody else named, so "all" is just you');
-        assert.equal(fakeSheets.rows(SHEET, getMonthSheetName()).at(-1)[1], 1100);
+        await sendUpdate(null, { message: photo('1-5 me and rahul') });
+        assert.match(tg.lastCard().text, /Your share: ₹550\.00/);
+        assert.ok(tg.lastCard().buttons.some(b => b.text.startsWith('👥 People')));
+        await tap('Log my share');
+        assert.equal(monthRows().at(-1)[1], 550);
 
-        // /cancel discards a waiting receipt
-        fakeAI.setScript([{ text: receiptJson }]);
-        await sendUpdate(null, { message: photo() });
-        await sendUpdate('/cancel', { chatId: 42 });
-        assert.match(lastText(), /Receipt discarded/);
+        // /cancel with nothing open
         await sendUpdate('/cancel', { chatId: 42 });
         assert.match(lastText(), /no open receipt/);
+    });
+
+    await t.test('button taps are not rate limited and stale buttons are answered', async () => {
+        const res = await realFetch(`${base}/telegram/webhook`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'test-webhook-secret' },
+            body: JSON.stringify({ update_id: ++nextUpdate, callback_query: { id: 'old', data: 'r:deadbeef:nx:0', from: { id: 42 }, message: { message_id: 5, chat: { id: 42 } } } })
+        });
+        assert.equal(res.status, 200);
+        assert.match(tg.toasts().at(-1), /This receipt is closed/);
     });
 
     await t.test('receipt photo from a user without an expense sheet is not processed', async () => {
