@@ -1,0 +1,341 @@
+/* AI usage dashboard: extends style.css. */
+
+/* Series colors (validated with the dataviz palette checker, light on #FFFFFF, dark on #121929). */
+:root {
+    --free: #2F5BEA;
+    --paid: #EE8A2B;
+}
+
+:root[data-theme="dark"] {
+    --free: #7093FF;
+    --paid: #E0801F;
+}
+
+code {
+    font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+    font-size: .88em;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 0 5px;
+}
+
+/* ---------- Sign in ---------- */
+.signin {
+    max-width: 520px;
+    margin: 48px auto;
+}
+
+.signin h1 {
+    margin-bottom: 6px;
+}
+
+.signin-row {
+    display: flex;
+    gap: 10px;
+    margin-top: 18px;
+}
+
+.signin-row input {
+    flex: 1;
+    min-width: 0;
+    padding: 9px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--surface);
+}
+
+.signin-row input:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+}
+
+.signin-error {
+    margin-top: 12px;
+    color: var(--bad);
+    font-size: .9rem;
+}
+
+/* ---------- Hero ---------- */
+.hero-note {
+    color: var(--muted);
+    font-size: .88rem;
+}
+
+.hero-stats {
+    flex-wrap: wrap;
+    row-gap: 18px;
+}
+
+/* ---------- Free / paid bar ---------- */
+.tier-wrap {
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--line);
+    padding-top: 20px;
+}
+
+.tier-head {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+
+.tier-bar {
+    display: flex;
+    gap: 2px;
+    height: 14px;
+}
+
+.tier-bar span {
+    min-width: 4px;
+    height: 100%;
+}
+
+.tier-bar span:first-child {
+    border-radius: 4px 0 0 4px;
+}
+
+.tier-bar span:last-child {
+    border-radius: 0 4px 4px 0;
+}
+
+.tier-bar span:only-child {
+    border-radius: 4px;
+}
+
+.tier-bar .empty-track {
+    flex: 1;
+    background: var(--seg-track);
+    border-radius: 4px;
+}
+
+.tier-legend {
+    display: flex;
+    gap: 28px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    font-size: .9rem;
+}
+
+.tier-legend .item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.tier-legend .name {
+    color: var(--muted);
+}
+
+.tier-legend .amt {
+    font-weight: 600;
+}
+
+.tier-legend .pct {
+    color: var(--faint);
+}
+
+/* Tier label in tables: a colored dot carries identity, the text stays in ink. */
+.tier {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: .84rem;
+    white-space: nowrap;
+}
+
+/* ---------- Daily numbers ---------- */
+.data-table {
+    margin-top: 14px;
+}
+
+.data-table summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: .86rem;
+    width: max-content;
+}
+
+.data-table summary:hover {
+    color: var(--ink);
+}
+
+.data-table .table-container {
+    max-height: 320px;
+    overflow: auto;
+    margin-top: 10px;
+}
+
+/* ---------- Models ---------- */
+.model-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.model-row .top {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: baseline;
+}
+
+.model-row .name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.model-row .amt {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.model-row .meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--muted);
+    font-size: .84rem;
+    margin: 2px 0 6px;
+}
+
+.model-row .track {
+    height: 6px;
+    background: var(--seg-track);
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.model-row .fill {
+    height: 100%;
+    border-radius: 3px;
+}
+
+.model-empty {
+    color: var(--muted);
+}
+
+/* ---------- Users table ---------- */
+#userTable tbody tr {
+    cursor: pointer;
+}
+
+#userTable tbody tr:hover {
+    background: var(--surface-2);
+}
+
+#userTable tbody tr[aria-selected="true"] {
+    background: color-mix(in srgb, var(--free) 9%, transparent);
+}
+
+#userTable tbody tr:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+}
+
+.user-name {
+    font-weight: 600;
+}
+
+.user-id {
+    display: block;
+    color: var(--faint);
+    font-size: .8rem;
+}
+
+.share {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.share .mini {
+    width: 48px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--free);
+    overflow: hidden;
+    display: inline-flex;
+    justify-content: flex-end;
+}
+
+.share .mini i {
+    display: block;
+    height: 100%;
+    background: var(--paid);
+    border-left: 2px solid var(--surface);
+}
+
+.muted {
+    color: var(--muted);
+}
+
+/* ---------- Detail ---------- */
+.detail {
+    margin-top: 16px;
+}
+
+.detail-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+    margin-bottom: 22px;
+}
+
+.detail-stats > div {
+    background: var(--surface-2);
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+.detail-stats dt {
+    color: var(--muted);
+    font-size: .82rem;
+}
+
+.detail-stats dd {
+    font-size: 1.15rem;
+    font-weight: 600;
+}
+
+.detail-stats .note {
+    font-size: .78rem;
+    font-weight: 400;
+    color: var(--muted);
+}
+
+.detail-h {
+    font-size: 1rem;
+    margin-bottom: 8px;
+}
+
+.status-pill {
+    font-size: .78rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+
+.status-pill.ok {
+    background: var(--good-bg);
+    color: var(--good);
+}
+
+.status-pill.fail {
+    background: var(--bad-bg);
+    color: var(--bad);
+}
+
+#recentTable td {
+    white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+    .signin-row {
+        flex-direction: column;
+    }
+}

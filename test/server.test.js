@@ -17,7 +17,8 @@ const SHEET_URL = `https://docs.google.com/spreadsheets/d/${SHEET}/edit#gid=0`;
 test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !MongoMemoryServer && 'mongodb-memory-server-core not installed' }, async (t) => {
     // Persistent dbPath so data survives the simulated outage/restart (like a real Atlas cluster)
     const dbPath = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'tracker-test-db-'));
-    const mem = await MongoMemoryServer.create({ instance: { dbPath, storageEngine: 'wiredTiger' } });
+    // launchTimeout: a cold mongod can take ~10s to open its storage on Windows (the library default is 10s)
+    const mem = await MongoMemoryServer.create({ instance: { dbPath, storageEngine: 'wiredTiger', launchTimeout: 30000 } });
     process.env.MONGO_URI = mem.getUri() + 'tracker-test';
 
     const tg = installTelegramStub();
@@ -136,6 +137,33 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         assert.equal(u.usage.free.outputTokens, 40);
         assert.equal(u.usage.paid, undefined);
         await ModelPrice.deleteMany({});
+    });
+
+    await t.test("usage dashboard API returns per-user totals and one user's recent calls", async () => {
+        process.env.ADMIN_TOKEN = 'e2e-admin-token-0123456789';
+        const auth = { headers: { Authorization: 'Bearer e2e-admin-token-0123456789' } };
+        try {
+            const today = formatISTDate();
+            const sum = await (await realFetch(`${base}/api/admin/usage?from=${today}&to=${today}`, auth)).json();
+            const me = sum.users.find(u => u.chatId === 42);
+            assert.ok(me, 'chat 42 is listed');
+            assert.equal(me.free.inputTokens, 1000);
+            assert.equal(me.free.requests, 1);
+            assert.equal(me.paid.requests, 0);
+            assert.equal(sum.totals.free.outputTokens >= 40, true);
+            assert.ok(sum.daily.some(d => d.day === today && d.free.inputTokens >= 1000));
+            assert.ok(sum.models.some(m => m.model === 'test-model' && m.paid === false));
+
+            const one = await (await realFetch(`${base}/api/admin/usage/users/42?from=${today}&to=${today}`, auth)).json();
+            assert.equal(one.user.chatId, 42);
+            assert.equal(one.user.lifetime.free.outputTokens, 40);
+            assert.equal(one.recent[0].feature, 'chat');
+            assert.equal(one.recent[0].inputTokens, 1000);
+
+            assert.equal((await realFetch(`${base}/api/admin/usage`)).status, 401);
+        } finally {
+            delete process.env.ADMIN_TOKEN;
+        }
     });
 
     await t.test('BUG FIX: after the Mongo connection drops (frozen serverless instance) the user is NOT sent to setup', async () => {

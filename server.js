@@ -18,6 +18,7 @@ const { pickReceiptFile } = require('./lib/receipts');
 const { handleReceiptPhoto, handleReceiptText, handleReceiptCallback, cancelPendingReceipt } = require('./lib/receiptFlow');
 const { answerCallbackQuery } = require('./lib/telegram');
 const { runWithUsageContext } = require('./lib/usage');
+const usageReport = require('./lib/usageReport');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -420,6 +421,75 @@ app.get('/api/dashboard/data', authenticateToken, async (req, res) => {
     } catch (err) {
         console.error("Dashboard data error:", err);
         res.status(500).json({ error: "Failed to fetch data" });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Admin: AI usage dashboard (public/usage.html)
+// Enabled only when ADMIN_TOKEN is set (16+ characters). The page sends it as a Bearer token.
+// ---------------------------------------------------------------------------
+
+const ADMIN_MIN_TOKEN_LENGTH = 16;
+const ADMIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const ADMIN_FAIL_MAX = 10;
+const adminFailures = new Map(); // ip -> { start, count } (per instance; slows down guessing)
+
+function requireAdmin(req, res, next) {
+    const expected = process.env.ADMIN_TOKEN || '';
+    if (expected.length < ADMIN_MIN_TOKEN_LENGTH) {
+        return res.status(503).json({ error: `Usage dashboard is disabled. Set ADMIN_TOKEN (at least ${ADMIN_MIN_TOKEN_LENGTH} characters) to enable it.` });
+    }
+    // Vercel puts the real client address in x-vercel-forwarded-for / x-real-ip (req.ip is the proxy).
+    const ip = String(req.headers['x-vercel-forwarded-for'] || req.headers['x-real-ip'] || req.ip || 'unknown').split(',')[0].trim();
+    const now = Date.now();
+    let f = adminFailures.get(ip);
+    if (f && now - f.start > ADMIN_FAIL_WINDOW_MS) { adminFailures.delete(ip); f = null; }
+    if (f && f.count >= ADMIN_FAIL_MAX) return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
+
+    const header = req.headers.authorization || '';
+    const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!provided || !safeEqual(provided, expected)) {
+        if (!f) adminFailures.set(ip, f = { start: now, count: 0 });
+        f.count++;
+        if (adminFailures.size > 5000) adminFailures.clear();
+        return res.status(401).json({ error: 'Wrong admin token' });
+    }
+    adminFailures.delete(ip);
+    res.set('Cache-Control', 'no-store');
+    next();
+}
+
+async function requireDb(res) {
+    if (!isDbConfigured()) { res.status(503).json({ error: 'MongoDB is not configured (MONGO_URI).' }); return false; }
+    try { await connectDB(); return true; } catch (e) {
+        res.status(503).json({ error: 'Database unavailable, try again in a few seconds.' });
+        return false;
+    }
+}
+
+app.get('/api/admin/usage', requireAdmin, async (req, res) => {
+    const range = usageReport.parseRange(req.query);
+    if (range.error) return res.status(400).json({ error: range.error });
+    if (!await requireDb(res)) return;
+    try {
+        res.json(await usageReport.getUsageSummary(range));
+    } catch (err) {
+        console.error('Usage summary error:', err);
+        res.status(500).json({ error: 'Failed to load usage' });
+    }
+});
+
+app.get('/api/admin/usage/users/:chatId', requireAdmin, async (req, res) => {
+    const range = usageReport.parseRange(req.query);
+    if (range.error) return res.status(400).json({ error: range.error });
+    const { chatId, error } = usageReport.parseChatId(req.params.chatId);
+    if (error) return res.status(400).json({ error });
+    if (!await requireDb(res)) return;
+    try {
+        res.json(await usageReport.getUserUsage(chatId, range));
+    } catch (err) {
+        console.error('User usage error:', err);
+        res.status(500).json({ error: 'Failed to load usage' });
     }
 });
 
