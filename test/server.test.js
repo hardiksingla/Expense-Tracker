@@ -112,6 +112,32 @@ test('HTTP server end-to-end (requires mongodb-memory-server-core)', { skip: !Mo
         assert.equal(lastText(), "Today's Total Expenses: ₹120.00");
     });
 
+    await t.test('AI token usage is saved per call, per day and on the user (free vs paid)', async () => {
+        const { LlmCall, UsageDaily, ModelPrice } = require('../models');
+        require('../lib/usage')._resetPriceCache();
+        await ModelPrice.create({ model: 'test-model', inputPerM: 1, cachedInputPerM: 0.25, outputPerM: 4 });
+        tg.clear();
+        fakeAI.setScript([{ text: 'Hi!', usage: { promptTokenCount: 1000, cachedContentTokenCount: 400, candidatesTokenCount: 30, thoughtsTokenCount: 10 } }]);
+        await sendUpdate('hello there', { chatId: 42, updateId: 77001 });
+        assert.equal(lastText(), 'Hi!');
+
+        const call = await LlmCall.findOne({ requestId: 'tg:77001' }).lean();
+        assert.equal(call.chatId, 42);
+        assert.equal(call.feature, 'chat');
+        assert.equal(call.paid, false);
+        assert.deepEqual([call.inputTokens, call.cachedInputTokens, call.outputTokens, call.reasoningTokens], [1000, 400, 40, 10]);
+        assert.equal(call.costUsd, 0, 'free key: nothing billed');
+        assert.equal(call.listCostUsd, (600 * 1 + 400 * 0.25 + 40 * 4) / 1e6);
+
+        const day = await UsageDaily.findById(`42|${formatISTDate()}|test-model|free`).lean();
+        assert.equal(day.requests, 1);
+        assert.equal(day.inputTokens, 1000);
+        const u = await User.findOne({ chatId: 42 }).lean();
+        assert.equal(u.usage.free.outputTokens, 40);
+        assert.equal(u.usage.paid, undefined);
+        await ModelPrice.deleteMany({});
+    });
+
     await t.test('BUG FIX: after the Mongo connection drops (frozen serverless instance) the user is NOT sent to setup', async () => {
         // Simulate a Vercel freeze/thaw: the server goes away and comes back while our client is stale.
         // mongodb-memory-server may come back EMPTY after a restart; a real cluster keeps its data,

@@ -60,7 +60,7 @@ function installTelegramStub() {
 /**
  * Fake @google/genai client. `script` is an array of steps; each step is either
  *  - an Error to throw,
- *  - { calls: [{name, args}], text } for a model turn,
+ *  - { calls: [{name, args}], text, usage } for a model turn (usage = Gemini usageMetadata),
  *  - a function (request) => step.
  */
 function createFakeGenAI() {
@@ -81,7 +81,8 @@ function createFakeGenAI() {
                 return {
                     candidates: [{ content: { role: 'model', parts } }],
                     functionCalls: (step.calls || []).map((c, i) => ({ name: c.name, args: c.args, id: `call_${i}` })),
-                    text: step.text || undefined
+                    text: step.text || undefined,
+                    usageMetadata: step.usage
                 };
             }
         }

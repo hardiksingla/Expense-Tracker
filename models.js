@@ -109,7 +109,86 @@ const pendingReceiptSchema = new mongoose.Schema({
     createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 }
 }, { versionKey: false });
 
+// ---------------------------------------------------------------------------
+// AI usage tracking (written by lib/usage.js). "free" = primary (free-tier) keys, "paid" = fallback keys.
+// In every token field set, inputTokens includes cachedInputTokens and outputTokens includes reasoningTokens.
+
+// One document per HTTP request to a model, successful or not.
+const llmCallSchema = new mongoose.Schema({
+    chatId: { type: Number, default: null },
+    requestId: { type: String },          // groups every call made for one Telegram update
+    feature: { type: String },            // 'chat' | 'receipt_extract' | 'receipt_split'
+    turn: { type: Number },               // agent-loop turn (1..5); 1 for one-shot calls
+    provider: { type: String },           // 'gemini' | 'openai'
+    baseUrl: { type: String },
+    model: { type: String },
+    keyLabel: { type: String },           // 'primary key #2' - never the key itself
+    paid: { type: Boolean, default: false },
+    status: { type: String },             // 'ok' | 'retry' | 'skip' | 'fatal'
+    errorMsg: { type: String },
+    latencyMs: { type: Number },
+    inputTokens: { type: Number, default: 0 },
+    cachedInputTokens: { type: Number, default: 0 },
+    outputTokens: { type: Number, default: 0 },
+    reasoningTokens: { type: Number, default: 0 },
+    totalTokens: { type: Number, default: 0 },
+    hasUsage: { type: Boolean, default: false },  // false when the provider reported no token counts
+    costUsd: { type: Number, default: 0 },        // billed: list cost on paid keys, 0 on free keys
+    listCostUsd: { type: Number, default: null }, // at model_prices rates on any key (null = no price set)
+    createdAt: { type: Date, default: Date.now }
+}, { versionKey: false });
+llmCallSchema.index({ chatId: 1, createdAt: -1 });
+llmCallSchema.index({ requestId: 1 });
+llmCallSchema.index({ paid: 1, createdAt: -1 });
+// Optional retention: LLM_CALLS_TTL_DAYS=180 deletes raw call logs after 180 days (daily totals stay).
+if (Number(process.env.LLM_CALLS_TTL_DAYS) > 0) {
+    llmCallSchema.index({ createdAt: 1 }, { expireAfterSeconds: Number(process.env.LLM_CALLS_TTL_DAYS) * 86400 });
+}
+
+// Running totals per user, IST day, model and tier. _id = "<chatId|none>|<YYYY-MM-DD>|<model>|<free|paid>".
+const usageDailySchema = new mongoose.Schema({
+    _id: { type: String },
+    chatId: { type: Number, default: null },
+    day: { type: String },                // IST date, YYYY-MM-DD
+    model: { type: String },
+    paid: { type: Boolean },
+    requests: { type: Number, default: 0 },    // AI tasks answered (a chat message, a receipt read, ...)
+    calls: { type: Number, default: 0 },       // HTTP calls that succeeded
+    failedCalls: { type: Number, default: 0 },
+    inputTokens: { type: Number, default: 0 },
+    cachedInputTokens: { type: Number, default: 0 },
+    outputTokens: { type: Number, default: 0 },
+    reasoningTokens: { type: Number, default: 0 },
+    costUsd: { type: Number, default: 0 },
+    listCostUsd: { type: Number, default: 0 },
+    updatedAt: { type: Date }
+}, { versionKey: false });
+usageDailySchema.index({ chatId: 1, day: -1 });
+usageDailySchema.index({ day: -1, paid: 1 });
+
+// Price per million tokens in USD. For a model, the newest entry with effectiveFrom <= now applies.
+const modelPriceSchema = new mongoose.Schema({
+    model: { type: String, required: true },
+    inputPerM: { type: Number, required: true },
+    cachedInputPerM: { type: Number },    // defaults to inputPerM when missing
+    outputPerM: { type: Number, required: true },
+    effectiveFrom: { type: Date, default: () => new Date(0) },
+    note: { type: String }
+}, { versionKey: false });
+modelPriceSchema.index({ model: 1, effectiveFrom: -1 });
+
+// Lifetime totals per tier, kept on the user document.
+const usageTotals = {
+    requests: Number, calls: Number, failedCalls: Number,
+    inputTokens: Number, cachedInputTokens: Number, outputTokens: Number, reasoningTokens: Number,
+    costUsd: Number, listCostUsd: Number
+};
+userSchema.add({ usage: { free: usageTotals, paid: usageTotals, lastUsedAt: Date } });
+
 const User = mongoose.models.User || mongoose.model('User', userSchema);
+const LlmCall = mongoose.models.LlmCall || mongoose.model('LlmCall', llmCallSchema, 'llm_calls');
+const UsageDaily = mongoose.models.UsageDaily || mongoose.model('UsageDaily', usageDailySchema, 'usage_daily');
+const ModelPrice = mongoose.models.ModelPrice || mongoose.model('ModelPrice', modelPriceSchema, 'model_prices');
 const ProcessedUpdate = mongoose.models.ProcessedUpdate || mongoose.model('ProcessedUpdate', processedUpdateSchema);
 const PendingReceipt = mongoose.models.PendingReceipt || mongoose.model('PendingReceipt', pendingReceiptSchema);
 
@@ -127,4 +206,7 @@ async function markUpdateProcessed(updateId) {
     }
 }
 
-module.exports = { connectDB, isDbConfigured, markUpdateProcessed, User, ProcessedUpdate, PendingReceipt };
+module.exports = {
+    connectDB, isDbConfigured, markUpdateProcessed,
+    User, ProcessedUpdate, PendingReceipt, LlmCall, UsageDaily, ModelPrice
+};

@@ -17,6 +17,7 @@ const { isValidISODate } = require('./lib/time');
 const { pickReceiptFile } = require('./lib/receipts');
 const { handleReceiptPhoto, handleReceiptText, handleReceiptCallback, cancelPendingReceipt } = require('./lib/receiptFlow');
 const { answerCallbackQuery } = require('./lib/telegram');
+const { runWithUsageContext } = require('./lib/usage');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -80,7 +81,8 @@ app.post('/webhook', async (req, res) => {
 
         if (message && msgType === 'text') {
             const spreadsheetId = process.env.Hardiksingla07_SPREADSHEET_ID;
-            const result = await processExpenseMessage(message, spreadsheetId);
+            const result = await runWithUsageContext({ chatId: null, requestId: `wa:${payload?.data?.id || Date.now()}` },
+                () => processExpenseMessage(message, spreadsheetId));
             if (result?.error) console.error("WA processing error:", result.error);
         }
         // ONLY send 200 AFTER processing is complete to keep Vercel alive
@@ -302,7 +304,13 @@ async function routeTelegramText(ctx) {
 }
 
 // Telegram Webhook endpoint
-app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, async (req, res) => {
+// Every AI call made while handling the update is tagged with this chat (lib/usage.js).
+app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, (req, res) => runWithUsageContext(
+    { chatId: req.chatId, requestId: `tg:${req.body?.update_id ?? Date.now()}` },
+    () => handleTelegramUpdate(req, res)
+));
+
+async function handleTelegramUpdate(req, res) {
     const callbackQuery = req.body?.callback_query;
     if (callbackQuery) {
         const ctx = {
@@ -363,7 +371,7 @@ app.post('/telegram/webhook', verifyTelegramWebhook, telegramAuthMiddleware, asy
     // Always 200 so Telegram doesn't re-deliver (which would log expenses twice).
     // Sent only after all work is complete so Vercel does not terminate the process early.
     res.status(200).send('Telegram webhook processed');
-});
+}
 
 // ---------------------------------------------------------------------------
 // Dashboard API
