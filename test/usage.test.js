@@ -171,3 +171,27 @@ test('paid fallback on a priced model is billed; free Gemini is not', async () =
     assert.equal(paid.costUsd, 0.161303);
     assert.ok(flushes[0].writes.callDocs.filter(d => !d.paid).every(d => d.costUsd === 0));
 });
+
+test('USD -> INR rate: env override, live rate cached, fallback when the live rate fails', async () => {
+    const fx = require('../lib/fxRate');
+    const saved = process.env.USD_INR_RATE;
+    try {
+        process.env.USD_INR_RATE = '90';
+        assert.deepEqual(await fx.getUsdInrRate(), { rate: 90, source: 'env', asOf: null });
+        delete process.env.USD_INR_RATE;
+
+        let calls = 0;
+        fx.setFetch(async () => { calls++; return { ok: true, json: async () => ({ rates: { INR: 92.58 }, time_last_update_unix: 1797811351 }) }; });
+        const live = await fx.getUsdInrRate();
+        assert.equal(live.rate, 92.58);
+        assert.equal(live.source, 'live');
+        await fx.getUsdInrRate();
+        assert.equal(calls, 1, 'second call is served from the cache');
+
+        fx.setFetch(async () => { throw new Error('offline'); });
+        assert.deepEqual(await fx.getUsdInrRate(), { rate: fx.FALLBACK_RATE, source: 'fallback', asOf: null });
+    } finally {
+        fx.setFetch(null);
+        if (saved === undefined) delete process.env.USD_INR_RATE; else process.env.USD_INR_RATE = saved;
+    }
+});

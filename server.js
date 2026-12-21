@@ -21,6 +21,7 @@ const { handleReceiptPhoto, handleReceiptText, handleReceiptCallback, cancelPend
 const { answerCallbackQuery } = require('./lib/telegram');
 const { runWithUsageContext } = require('./lib/usage');
 const usageReport = require('./lib/usageReport');
+const { getUsdInrRate } = require('./lib/fxRate');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -488,7 +489,8 @@ app.get('/api/admin/usage', requireAdmin, async (req, res) => {
     if (range.error) return res.status(400).json({ error: range.error });
     if (!await requireDb(res)) return;
     try {
-        res.json(await usageReport.getUsageSummary(range));
+        const [summary, fx] = await Promise.all([usageReport.getUsageSummary(range), getUsdInrRate()]);
+        res.json({ ...summary, fx });
     } catch (err) {
         console.error('Usage summary error:', err);
         res.status(500).json({ error: 'Failed to load usage' });
@@ -502,7 +504,8 @@ app.get('/api/admin/usage/users/:chatId', requireAdmin, async (req, res) => {
     if (error) return res.status(400).json({ error });
     if (!await requireDb(res)) return;
     try {
-        res.json(await usageReport.getUserUsage(chatId, range));
+        const [detail, fx] = await Promise.all([usageReport.getUserUsage(chatId, range), getUsdInrRate()]);
+        res.json({ ...detail, fx });
     } catch (err) {
         console.error('User usage error:', err);
         res.status(500).json({ error: 'Failed to load usage' });

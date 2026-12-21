@@ -24,14 +24,23 @@ const nf = new Intl.NumberFormat('en-US');
 const cf = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
 const fmtInt = (n) => nf.format(Math.round(n || 0));
 const fmtTok = (n) => (Math.abs(n || 0) < 10000 ? fmtInt(n) : cf.format(n));
-function fmtUsd(v) {
-    v = v || 0;
-    if (v === 0) return '$0';
+// Costs arrive in USD; the server sends the USD -> INR rate with them (state.summary.fx).
+const inr = new Intl.NumberFormat('en-IN');
+const usdInrRate = () => state.summary?.fx?.rate || 92.5;
+function fmtInr(usd) {
+    const v = (usd || 0) * usdInrRate();
+    if (v === 0) return '₹0';
     const a = Math.abs(v);
-    if (a >= 100) return '$' + nf.format(Math.round(v));
-    if (a >= 1) return '$' + v.toFixed(2);
-    if (a >= 0.01) return '$' + v.toFixed(3);
-    return '$' + v.toPrecision(2);
+    if (a >= 100) return '₹' + inr.format(Math.round(v));
+    if (a >= 0.01) return '₹' + v.toFixed(2);
+    return '₹' + v.toPrecision(2);
+}
+function fxLabel(fx) {
+    if (!fx) return '';
+    const rate = `$1 = ₹${fx.rate.toFixed(2)}`;
+    if (fx.source === 'live') return ` · ${rate} (live rate${fx.asOf ? ', ' + new Date(fx.asOf).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : ''})`;
+    if (fx.source === 'env') return ` · ${rate} (fixed rate)`;
+    return ` · ${rate} (approximate rate; live rate unavailable)`;
 }
 const pct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
 const tokens = (t) => (t?.inputTokens || 0) + (t?.outputTokens || 0);
@@ -95,6 +104,7 @@ async function load() {
         state.summary = summary;
         state.detail = detail;
         notice('');
+        $('rangeLabel').textContent = `${fmtDay(from)} – ${fmtDay(to)} ${to.slice(0, 4)} · India time${fxLabel(summary.fx)}`;
         render();
     } catch (e) {
         if (e.message !== 'unauthorized' && seq === loadSeq) notice(`Couldn't load usage: ${e.message}`);
@@ -146,11 +156,11 @@ function renderHero(s) {
     const calls = f.calls + p.calls + failed;
     const freeTok = tokens(f), paidTok = tokens(p);
 
-    $('paidSpend').textContent = fmtUsd(p.costUsd);
+    $('paidSpend').textContent = fmtInr(p.costUsd);
     $('paidNote').textContent = p.requests
         ? `${fmtInt(p.requests)} request${p.requests === 1 ? '' : 's'} needed the paid fallback (${pct(p.requests, requests)}%)`
         : 'Nothing went to the paid fallback';
-    $('freeValue').textContent = fmtUsd(f.listCostUsd);
+    $('freeValue').textContent = fmtInr(f.listCostUsd);
     $('totalTokens').textContent = fmtTok(freeTok + paidTok);
     $('cachedNote').textContent = `${pct(cached, inTok)}% of input cached`;
     $('totalRequests').textContent = fmtInt(requests);
@@ -167,7 +177,7 @@ function renderHero(s) {
     $('tierLegend').innerHTML = [['free', 'Free keys', freeTok, f], ['paid', 'Paid fallback', paidTok, p]].map(([k, name, v, t]) => `
         <div class="item"><span class="dot" style="background:var(--${k})"></span>
             <span class="name">${name}</span><span class="amt">${fmtTok(v)} tokens</span>
-            <span class="pct">${pct(v, total)}% · ${fmtInt(t.requests)} requests${k === 'paid' ? ' · ' + fmtUsd(t.costUsd) : ''}</span></div>`).join('');
+            <span class="pct">${pct(v, total)}% · ${fmtInt(t.requests)} requests${k === 'paid' ? ' · ' + fmtInr(t.costUsd) : ''}</span></div>`).join('');
 }
 
 function themeColors() {
@@ -193,7 +203,7 @@ function renderTrend() {
     const daily = sel ? state.detail.daily : state.summary.daily;
     const metric = state.metric;
     const sets = seriesFor(daily, metric, labels);
-    const fmt = metric === 'cost' ? fmtUsd : metric === 'tokens' ? fmtTok : fmtInt;
+    const fmt = metric === 'cost' ? fmtInr : metric === 'tokens' ? fmtTok : fmtInt;
 
     const who = sel ? userLabel(state.detail.user).name : null;
     $('trendTitle').textContent = sel ? `Usage over time: ${who}` : 'Usage over time';
@@ -208,7 +218,7 @@ function renderTrend() {
     $('dailyTable').querySelector('tbody').innerHTML = labels.slice().reverse().map((day) => {
         const i = labels.indexOf(day);
         return `<tr><td>${fmtDay(day)}</td><td class="num">${fmtInt(all.free[i])}</td><td class="num">${fmtInt(all.paid[i])}</td>
-            <td class="num">${fmtInt(req.free[i] + req.paid[i])}</td><td class="num">${fmtUsd(cost.paid[i])}</td></tr>`;
+            <td class="num">${fmtInt(req.free[i] + req.paid[i])}</td><td class="num">${fmtInr(cost.paid[i])}</td></tr>`;
     }).join('');
 
     Chart.defaults.color = c.muted;
@@ -253,7 +263,7 @@ function renderTrend() {
                 x: { stacked: true, grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 10, maxRotation: 0 } },
                 y: {
                     stacked: true, beginAtZero: true, border: { display: false }, grid: { color: c.line },
-                    ticks: { maxTicksLimit: 5, callback: (v) => (metric === 'cost' ? fmtUsd(v) : fmtTok(v)) }
+                    ticks: { maxTicksLimit: 5, callback: (v) => (metric === 'cost' ? fmtInr(v) : fmtTok(v)) }
                 }
             }
         }
@@ -271,7 +281,7 @@ function renderModels() {
         const failed = m.failedCalls ? ` · ${fmtInt(m.failedCalls)} failed` : '';
         return `<li class="model-row">
             <div class="top"><span class="name">${esc(m.model)}</span>
-                <span class="amt">${m.paid ? fmtUsd(m.costUsd) : fmtUsd(m.listCostUsd) + ' value'}</span></div>
+                <span class="amt">${m.paid ? fmtInr(m.costUsd) : fmtInr(m.listCostUsd) + ' value'}</span></div>
             <div class="meta"><span class="tier"><span class="dot" style="background:var(--${tier})"></span>${m.paid ? 'Paid fallback' : 'Free keys'}</span>
                 <span>${fmtTok(tokens(m))} tokens · ${fmtInt(m.requests)} req${failed}</span></div>
             <div class="track"><div class="fill" style="width:${(tokens(m) / max) * 100}%;background:var(--${tier})"></div></div>
@@ -324,8 +334,8 @@ function renderUsers(users) {
             <td class="num">${fmtTok(u.free.outputTokens + u.paid.outputTokens)}</td>
             <td class="num"><span class="share" title="${pct(tokens(u.paid), all)}% of tokens on the paid fallback">
                 <span class="mini" aria-hidden="true"><i style="width:${share ? Math.max(share * 100, 6) : 0}%${share ? '' : ';border:0'}"></i></span>${pct(tokens(u.paid), all)}%</span></td>
-            <td class="num">${fmtUsd(u.paid.costUsd)}</td>
-            <td class="num">${fmtUsd(u.free.listCostUsd)}</td>
+            <td class="num">${fmtInr(u.paid.costUsd)}</td>
+            <td class="num">${fmtInr(u.free.listCostUsd)}</td>
             <td>${u.lastDay ? fmtDay(u.lastDay) : '–'}</td>
         </tr>`;
     }).join('');
@@ -344,8 +354,8 @@ function renderDetail() {
     const lt = d.user.lifetime;
     const stat = (label, value, note = '') => `<div><dt>${label}</dt><dd>${value}${note ? `<div class="note">${note}</div>` : ''}</dd></div>`;
     $('lifetimeStats').innerHTML = lt ? [
-        stat('All-time paid cost', fmtUsd(lt.paid.costUsd), `${fmtInt(lt.paid.requests)} paid requests`),
-        stat('All-time free value', fmtUsd(lt.free.listCostUsd), `${fmtInt(lt.free.requests)} free requests`),
+        stat('All-time paid cost', fmtInr(lt.paid.costUsd), `${fmtInt(lt.paid.requests)} paid requests`),
+        stat('All-time free value', fmtInr(lt.free.listCostUsd), `${fmtInt(lt.free.requests)} free requests`),
         stat('All-time input', fmtTok(lt.free.inputTokens + lt.paid.inputTokens) + ' tok',
             `${pct(lt.free.cachedInputTokens + lt.paid.cachedInputTokens, lt.free.inputTokens + lt.paid.inputTokens)}% cached`),
         stat('All-time output', fmtTok(lt.free.outputTokens + lt.paid.outputTokens) + ' tok',
@@ -358,7 +368,7 @@ function renderDetail() {
     $('recentTable').querySelector('tbody').innerHTML = d.recent.map(r => {
         const ok = r.status === 'ok';
         const statusText = ok ? 'OK' : ({ retry: 'Busy / quota', skip: 'Key or model error', fatal: 'Failed' }[r.status] || r.status);
-        const cost = r.paid ? fmtUsd(r.costUsd) : (r.listCostUsd != null ? `<span class="muted">free (${fmtUsd(r.listCostUsd)})</span>` : '<span class="muted">free</span>');
+        const cost = r.paid ? fmtInr(r.costUsd) : (r.listCostUsd != null ? `<span class="muted">free (${fmtInr(r.listCostUsd)})</span>` : '<span class="muted">free</span>');
         return `<tr>
             <td>${fmtTime(r.createdAt)}</td>
             <td>${esc(FEATURES[r.feature] || r.feature || '–')}${r.turn > 1 ? ` <span class="muted">· turn ${r.turn}</span>` : ''}</td>
