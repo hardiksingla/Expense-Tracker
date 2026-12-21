@@ -277,3 +277,25 @@ test('unknown tool names are answered with an error, not a crash', async () => {
     const r = await gemini.processExpenseMessage('x', SHEET, { chatId: 1, sendTelegramReply: c.send });
     assert.equal(r.finalReply, 'done');
 });
+
+test('/misc: expenses go to the Misc tab (created with headers), not the month tab, and bike logging is off', async () => {
+    const c = setup();
+    fake.setScript([{ calls: [{ name: 'logExpense', args: logArgs(500, { category: 'Shopping', need_want: 'Want' }) }] }]);
+    const r = await gemini.processExpenseMessage('500 gift', SHEET, {
+        chatId: 1, sendTelegramReply: c.send, bikeSpreadsheetId: BIKE, expenseSheetName: 'Misc'
+    });
+    assert.equal(r.executedToolsCount, 1);
+    assert.deepEqual(c.msgs, ['✅ Added Expense to Misc: ₹500 for Shopping (Want).']);
+    const misc = fakeSheets.rows(SHEET, 'Misc');
+    assert.deepEqual(misc[0], EXPENSE_HEADERS);
+    assert.equal(misc.length, 2);
+    assert.equal(String(misc[1][1]), '500');
+    assert.equal(fakeSheets.rows(SHEET, 'November 2026').length, 2);
+    assert.deepEqual(fake.requests[0].config.tools[0].functionDeclarations.map(d => d.name), ['logExpense', 'queryExpenses']);
+
+    // The dashboard data leaves the Misc tab out
+    const { getAllExpenses } = require('../lib/expenses');
+    const all = await getAllExpenses(SHEET);
+    assert.equal(all.length, 1);
+    assert.equal(all[0].Amount, 42);
+});

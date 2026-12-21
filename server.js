@@ -7,9 +7,11 @@ const cors = require('cors');
 const { connectDB, isDbConfigured, User } = require('./models');
 // Warm up the DB connection on cold start; failures are handled per request.
 connectDB().catch(() => {});
+const { MISC_SHEET_NAME } = require('./lib/expenses');
+const { undoLast } = require('./lib/undo');
 const {
     processExpenseMessage, getTodayTotal, getMonthTotal, getAveragePerDayThisMonth, getCategoryOverviewThisMonth,
-    undoLastExpense, getLastExpense, getAllExpenses, verifySpreadsheetAccess, refreshFuelPrices, ensureBikeSheetsExist
+    getLastExpense, getAllExpenses, verifySpreadsheetAccess, refreshFuelPrices, ensureBikeSheetsExist
 } = require('./expenseService');
 const { telegramAuthMiddleware, verifyTelegramWebhook } = require('./telegramMiddleware');
 const { sendTelegramReply, sendChatAction, registerBotCommands } = require('./lib/telegram');
@@ -111,12 +113,13 @@ Ask questions, e.g. "how much did I spend on food this week?"
 📸 Send a photo of a bill to split it with friends: tap who had what (or type "1 me, 2 me and rahul, 3 all"), and I log your share and tell you what the others owe.
 
 **Commands**
+/misc <expense> – log to a separate "Misc" tab (e.g. /misc 500 gift); not counted in /today, /month or the dashboard
 /today – today's total
 /month – this month's total
 /avg – average spend per day this month
 /overview [month] – category breakdown (e.g. /overview October)
 /last – show the last expense
-/undo – delete the last expense
+/undo – delete the last expense (also from the bike sheet for bike entries)
 /cancel – discard a receipt waiting to be split
 /dashboard – link to the web dashboard
 /revoke – sign out all dashboard links
@@ -221,18 +224,24 @@ const sheetCommands = {
         if (overview.error) return ctx.reply(`⚠️ ${overview.error}`);
         await ctx.reply(overview);
     }),
-    '/undo': needsExpenseSheet(async (ctx) => {
-        const deletedAmount = await undoLastExpense(ctx.spreadsheetId);
-        if (deletedAmount !== null && deletedAmount !== undefined) {
-            await ctx.reply(`↩️ Undid the last recorded expense of ₹${deletedAmount}.`);
-        } else {
-            await ctx.reply(`⚠️ Could not find anything to undo.`);
+    // Works with either sheet linked: removes the newest entry, from both sheets for a bike expense.
+    '/undo': async (ctx) => {
+        const removed = await undoLast({ spreadsheetId: ctx.spreadsheetId, bikeSpreadsheetId: ctx.bikeSpreadsheetId });
+        if (!removed) return ctx.reply(`⚠️ Could not find anything to undo.`);
+        if (removed.bikeOnly) {
+            const amount = removed.amount ? ` of ₹${removed.amount}` : '';
+            return ctx.reply(`↩️ Removed the last bike entry${amount} from the bike sheet: ${removed.description}`);
         }
-    }),
+        const where = removed.sheetName === MISC_SHEET_NAME ? ` from ${MISC_SHEET_NAME}` : '';
+        let msg = `↩️ Undid the last recorded expense${where} of ₹${removed.amount}.`;
+        if (removed.bike === 'removed') msg += `\n🏍️ Also removed it from the bike sheet.`;
+        if (removed.bike === 'failed') msg += `\n⚠️ Couldn't remove it from the bike sheet; please delete it there.`;
+        await ctx.reply(msg);
+    },
     '/last': needsExpenseSheet(async (ctx) => {
         const lastExp = await getLastExpense(ctx.spreadsheetId);
         if (!lastExp) return ctx.reply(`⚠️ No recent expenses found.`);
-        await ctx.reply(`🕒 Last Expense:\n₹${lastExp.amount} for ${lastExp.category}\nDate: ${lastExp.date}\nDescription: ${lastExp.description}\nAdded At: ${lastExp.addedAt}`);
+        await ctx.reply(`🕒 Last Expense:\n₹${lastExp.amount} for ${lastExp.category}\nDate: ${lastExp.date}${lastExp.sheetName === MISC_SHEET_NAME ? ` (${MISC_SHEET_NAME})` : ''}\nDescription: ${lastExp.description}\nAdded At: ${lastExp.addedAt}`);
     }),
     '/dashboard': needsExpenseSheet(async (ctx) => {
         const token = jwt.sign({
@@ -257,15 +266,22 @@ const sheetCommands = {
     }
 };
 sheetCommands['/refreshfuelprices'] = sheetCommands['/refreshfuel'];
+// "/misc 500 gift" logs to the Misc tab of the expense sheet instead of the month tab.
+sheetCommands['/misc'] = needsExpenseSheet(async (ctx) => {
+    const text = ctx.text.trim().replace(/^\/misc(@\S+)?/i, '').trim();
+    if (!text) return ctx.reply(`⚠️ Add the expense after /misc, e.g. "/misc 500 gift".`);
+    return handleFreeText({ ...ctx, text }, { expenseSheetName: MISC_SHEET_NAME });
+});
 sheetCommands['/cancel'] = cancelPendingReceipt;
 
-async function handleFreeText(ctx) {
+async function handleFreeText(ctx, { expenseSheetName } = {}) {
     await sendChatAction(ctx.chatId, 'typing');
     const aiResult = await processExpenseMessage(ctx.text, ctx.spreadsheetId, {
         chatId: ctx.chatId,
         sendTelegramReply,
         bikeSpreadsheetId: ctx.bikeSpreadsheetId,
-        messageId: ctx.messageId
+        messageId: ctx.messageId,
+        expenseSheetName
     });
     if (aiResult.error) {
         await ctx.reply(`⚠️ Oops! ${aiResult.error}`);

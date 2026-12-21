@@ -234,7 +234,7 @@ test('bike: personal-sheet sync failure is surfaced as a warning on the confirma
     reset();
     fakeSheets.createBook(BIKE, {});
     fakeSheets.createBook(SHEET, {});
-    fakeSheets.failures['values.append'] = (p) => p.spreadsheetId === SHEET && p.range.endsWith('!A:J');
+    fakeSheets.failures['values.append'] = (p) => p.spreadsheetId === SHEET && p.range.endsWith('!A:K');
     const c = collector();
     const r = await bike.executeLogBikeEvent({ event_type: 'service', money: 100, description: 'wash' }, BIKE, SHEET, { chatId: 1, sendTelegramReply: c.send, messageId: 6 });
     assert.equal(r.success, true);
@@ -253,4 +253,96 @@ test('bike: invalid FuelPrices configuration is reported', async () => {
 
 test('formatISTDateTime used for AddedAt has the legacy shape', () => {
     assert.match(formatISTDateTime(), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+});
+
+test('bike: the date from the agent is used for the bike row and the personal sheet copy; bad dates fall back to today', async () => {
+    reset();
+    fakeSheets.createBook(BIKE, {});
+    fakeSheets.createBook(SHEET, {});
+    const c = collector();
+    await bike.executeLogBikeEvent({ event_type: 'service', category: 'washing', money: 150, description: 'Wash', date: '2026-10-15' },
+        BIKE, SHEET, { chatId: 1, sendTelegramReply: c.send, messageId: 31 });
+    const row = fakeSheets.rows(BIKE, 'BikeExpenses')[1];
+    assert.match(row[1], /^2026-10-15 \d{2}:\d{2}:\d{2}$/);
+    assert.equal(fakeSheets.rows(SHEET, 'October 2026')[1][0], '2026-10-15');
+
+    await bike.executeLogBikeEvent({ event_type: 'log', description: 'Chain noise', date: 'last week' },
+        BIKE, SHEET, { chatId: 1, sendTelegramReply: c.send, messageId: 32 });
+    assert.equal(fakeSheets.rows(BIKE, 'BikeExpenses')[2][1].slice(0, 10), formatISTDate());
+});
+
+test('undo and last include the Misc tab, picking the newest entry across tabs', async () => {
+    reset();
+    const m = getMonthSheetName();
+    const prev = previousMonthSheetName();
+    fakeSheets.createBook(SHEET, {
+        [m]: [HEAD, ['2026-12-01', '10', 'A', '', '', 'month', '', '', '2026-12-01 10:00:00']],
+        [prev]: [HEAD, ['2026-11-30', '30', 'C', '', '', 'backdated', '', '', '2026-12-01 09:00:00']],
+        [expenses.MISC_SHEET_NAME]: [HEAD, ['2026-12-01', '500', 'Shopping', '', '', 'gift', '', '', '2026-12-01 11:00:00']]
+    });
+    const last = await expenses.getLastExpense(SHEET);
+    assert.equal(last.amount, '500');
+    assert.equal(last.sheetName, 'Misc');
+    assert.deepEqual(await expenses.undoLastExpenseDetailed(SHEET), { amount: '500', sheetName: 'Misc' });
+    assert.equal(fakeSheets.rows(SHEET, 'Misc').length, 1);
+    assert.equal((await expenses.getLastExpense(SHEET)).amount, '10');
+    assert.equal(await expenses.undoLastExpense(SHEET), '10');
+    // A backdated entry added after the others sits in last month's tab and is still found
+    assert.equal(await expenses.undoLastExpense(SHEET), '30');
+    assert.equal(await expenses.undoLastExpense(SHEET), null);
+});
+
+test('undo: a bike expense is removed from the personal sheet AND the bike sheet', async () => {
+    reset();
+    fakeSheets.createBook(BIKE, {});
+    fakeSheets.createBook(SHEET, {});
+    const { undoLast } = require('../lib/undo');
+    const c = collector();
+    await bike.executeLogBikeEvent({ event_type: 'service', category: 'washing', money: 150, description: 'Wash' },
+        BIKE, SHEET, { chatId: 1, sendTelegramReply: c.send, messageId: 41 });
+    const month = getMonthSheetName(formatISTDate());
+    const bikeId = fakeSheets.rows(BIKE, 'BikeExpenses')[1][0];
+    assert.equal(fakeSheets.rows(SHEET, month)[1][10], bikeId);
+
+    const r = await undoLast({ spreadsheetId: SHEET, bikeSpreadsheetId: BIKE });
+    assert.equal(r.bike, 'removed');
+    assert.equal(String(r.amount), '150');
+    assert.equal(fakeSheets.rows(SHEET, month).length, 1);
+    assert.equal(fakeSheets.rows(BIKE, 'BikeExpenses').length, 1);
+    assert.equal(await undoLast({ spreadsheetId: SHEET, bikeSpreadsheetId: BIKE }), null);
+});
+
+test('undo: a newer bike-only observation is undone first; an older personal expense is left alone', async () => {
+    reset();
+    const month = getMonthSheetName();
+    fakeSheets.createBook(SHEET, { [month]: [HEAD, ['2026-12-01', '40', 'Food & Dining', '', '', 'tea', '', '', '2000-01-01 10:00:00']] });
+    fakeSheets.createBook(BIKE, {});
+    const { undoLast } = require('../lib/undo');
+    const c = collector();
+    await bike.executeLogBikeEvent({ event_type: 'log', category: 'observation', description: 'Chain noise' },
+        BIKE, SHEET, { chatId: 1, sendTelegramReply: c.send, messageId: 42 });
+
+    const r = await undoLast({ spreadsheetId: SHEET, bikeSpreadsheetId: BIKE });
+    assert.equal(r.bikeOnly, true);
+    assert.equal(r.description, 'Chain noise');
+    assert.equal(fakeSheets.rows(BIKE, 'BikeExpenses').length, 1);
+    assert.equal(fakeSheets.rows(SHEET, month).length, 2);
+
+    const r2 = await undoLast({ spreadsheetId: SHEET, bikeSpreadsheetId: BIKE });
+    assert.equal(r2.amount, '40');
+    assert.equal(r2.bike, null);
+});
+
+test('undo: a bike expense logged before the Bike Entry column existed is still paired by amount and time', async () => {
+    reset();
+    const month = getMonthSheetName();
+    const ms = Date.parse('2026-12-10T10:00:00+05:30');
+    const id = `bike_${ms}_abcde`;
+    fakeSheets.createBook(SHEET, { [month]: [HEAD, ['2026-12-10', '800', 'Transportation', 'Petrol', '', 'Fuel', 'UPI', 'Need', '2026-12-10 10:00:01']] });
+    fakeSheets.createBook(BIKE, { BikeExpenses: [['id'], [id, '2026-12-10 10:00:00', 'fuel', 'petrol', '', '800']] });
+    const { undoLast } = require('../lib/undo');
+    const r = await undoLast({ spreadsheetId: SHEET, bikeSpreadsheetId: BIKE });
+    assert.equal(r.bike, 'removed');
+    assert.equal(fakeSheets.rows(BIKE, 'BikeExpenses').length, 1);
+    assert.equal(fakeSheets.rows(SHEET, month).length, 1);
 });
